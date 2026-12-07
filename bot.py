@@ -557,6 +557,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "admin_servers" or data.startswith("admin_server_"):
         await handle_admin_server_callback(query, data, user_id, context)
     # Admin functions
+    elif data.startswith("show_all_users"):
+        await handle_admin_callback(query, data, user_id, context)
     elif data.startswith("admin_"):
         await handle_admin_callback(query, data, user_id, context)
     elif data.startswith("approve_") or data.startswith("reject_"):
@@ -1085,7 +1087,7 @@ async def handle_admin_callback(query, data, user_id, context: ContextTypes.DEFA
 
     if data == "admin_pending":
         await show_pending_approvals(query)
-    elif query.data.startswith("admin_users") or query.data.startwith("show_all_users"):
+    elif query.data.startswith("admin_users") or query.data.startswith("show_all_users"):
         await show_all_users(query)
     elif data == "admin_tickets":
         await show_all_tickets(query)
