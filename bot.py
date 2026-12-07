@@ -1085,7 +1085,7 @@ async def handle_admin_callback(query, data, user_id, context: ContextTypes.DEFA
 
     if data == "admin_pending":
         await show_pending_approvals(query)
-    elif data == "admin_users":
+    elif query.data.startswith("admin_users"):
         await show_all_users(query)
     elif data == "admin_tickets":
         await show_all_tickets(query)
@@ -1686,33 +1686,57 @@ async def show_pending_approvals(query, context: ContextTypes.DEFAULT_TYPE = Non
     )
 
 async def show_all_users(query):
-    """Show all users"""
+    """Show all users with pagination."""
     import sqlite3
+    import math
+
+    page_size = 10
+
+    # Extract page number from callback data
+    # show_all_users     -> page 0
+    # show_all_users:2   -> page 2
+    page = int(query.data.split(":")[1]) if ":" in query.data else 0
+
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
 
+    # Count total users
+    cursor.execute("SELECT COUNT(*) FROM users")
+    total_users = cursor.fetchone()[0]
+    total_pages = max(1, math.ceil(total_users / page_size))
+
+    page = max(0, min(page, total_pages - 1))
+
     cursor.execute('''
-    SELECT u.user_id, u.first_name, u.username, COUNT(c.config_id), MAX(c.created_at)
-    FROM users u
-    LEFT JOIN configs c ON u.user_id = c.user_id
-    GROUP BY u.user_id
-    ORDER BY MAX(c.created_at) DESC NULLS LAST
-    LIMIT 50
-    ''')
+        SELECT u.user_id, u.first_name, u.username,
+               COUNT(c.config_id), MAX(c.created_at)
+        FROM users u
+        LEFT JOIN configs c ON u.user_id = c.user_id
+        GROUP BY u.user_id
+        ORDER BY MAX(c.created_at) DESC NULLS LAST,
+                 u.user_id ASC
+        LIMIT ? OFFSET ?
+    ''', (page_size, page * page_size))
 
     users = cursor.fetchall()
     conn.close()
 
     if not users:
         await query.edit_message_text(
-            "هیچ کارب��ی یافت نشد.",
+            "هیچ کاربری یافت نشد.",
             reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("🔙 بازگشت", callback_data="admin_menu")]
+                [InlineKeyboardButton(
+                    "🔙 بازگشت", callback_data="admin_menu"
+                )]
             ])
         )
         return
 
-    message = "👥 لیست کاربران:\n\n"
+    message = (
+        "👥 لیست کاربران:\n\n"
+        f"📊 تعداد کاربران: {total_users}\n"
+        f"📄 صفحه {page + 1} از {total_pages}\n\n"
+    )
 
     for user in users:
         user_id, first_name, username, config_count, last_created = user
@@ -1726,12 +1750,36 @@ async def show_all_users(query):
             f"📅 آخرین کانفیگ: {last_config}\n\n"
         )
 
-    # Add navigation
+    # Pagination
+    keyboard = []
+    navigation = []
+
+    if page > 0:
+        navigation.append(
+            InlineKeyboardButton(
+                "⬅️ قبلی",
+                callback_data=f"show_all_users:{page - 1}"
+            )
+        )
+
+    if page < total_pages - 1:
+        navigation.append(
+            InlineKeyboardButton(
+                "بعدی ➡️",
+                callback_data=f"show_all_users:{page + 1}"
+            )
+        )
+
+    if navigation:
+        keyboard.append(navigation)
+
+    keyboard.append([
+        InlineKeyboardButton("🔙 بازگشت", callback_data="admin_menu")
+    ])
+
     await query.edit_message_text(
         message,
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("🔙 بازگشت", callback_data="admin_menu")]
-        ])
+        reply_markup=InlineKeyboardMarkup(keyboard)
     )
 
 async def show_all_tickets(query):
