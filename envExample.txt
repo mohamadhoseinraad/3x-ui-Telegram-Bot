@@ -8,6 +8,7 @@ DB_FILE=xui_bot_.db
 ALLOW_BUY=true
 PAYMENT_MSG=for example your bank card number or payment link
 BOT_ID=vpnbot
+# MINI_APP_URL=https://vpn.example.com/mini-app
 
 # --- OPTIONAL: INITIAL SERVER (Legacy) ---
 # Servers are now stored dynamically in the database and managed via the Telegram Admin Panel.

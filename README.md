@@ -75,6 +75,38 @@ Edit the `config.py` file to set up your environment:
 
 ## Web App Usage
 
+### Telegram Mini App
+
+Open **پنل سرویس‌ها** from the bot's chat menu or from its `/start` message. The Mini App shows your wallet balance, VPN services, usage, connection links, and plans on active servers. Purchases, gifts, renewals, wallet top-ups, and support continue in the existing bot chat.
+
+#### Docker Compose
+
+Set `BOT_TOKEN`, `BOT_ID` (the bot's Telegram username), and `MINI_APP_URL=https://vpn.example.com/mini-app` in `.env`. Point the public HTTPS virtual host at `http://127.0.0.1:5501` so it serves both the Mini App routes and their static assets.
+
+Build the current source, then start the bot and Mini App from the same image.
+
+```sh
+docker build -t 3x-ui-telegram-bot:mini-app .
+BOT_IMAGE=3x-ui-telegram-bot:mini-app docker compose up -d bot mini-app
+```
+
+Both services use the existing `bot_data` volume. Use the same Compose project as your current bot to keep its SQLite data. Add `web` to the command if you also want to start or update the Flask control panel.
+
+#### Without Docker
+
+Run the Mini App service with the same `BOT_TOKEN`, `BOT_ID` (the bot's Telegram username), `DB_FILE`, and local timezone as the bot. Both processes must point to the same SQLite file.
+
+```sh
+python -m pip install -r requirements-web.txt gunicorn
+gunicorn --bind 127.0.0.1:5501 'mini_app:create_app()'
+```
+
+Proxy a public HTTPS hostname to port 5501, then set `MINI_APP_URL=https://vpn.example.com/mini-app` in the bot's environment and restart it. The bot registers the chat-menu button at startup. See [Telegram Mini Apps](https://core.telegram.org/bots/webapps).
+
+For local development, run `python -m flask --app mini_app run --port 5501`. Opening `/mini-app` in a regular browser shows the Telegram launch prompt. Viewing account data requires signed launch data from Telegram.
+
+### Flask web panel
+
 You can run a web version of the same management flows:
 
 1. Install web dependencies:

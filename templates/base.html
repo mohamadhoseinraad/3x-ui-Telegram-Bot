@@ -5,8 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{ title or t('site_title') }}</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+  {% block head %}{% endblock %}
 </head>
 <body>
+  {% block header %}
   <header class="topbar">
     <div class="container topbar-inner">
       <h1>{{ t('panel_title') }}</h1>
@@ -27,6 +29,7 @@
       {% endif %}
     </div>
   </header>
+  {% endblock %}
 
   <main class="container">
     {% with messages = get_flashed_messages(with_categories=true) %}

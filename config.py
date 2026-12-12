@@ -7,6 +7,7 @@ import random
 import re
 import json
 from pathlib import Path
+from urllib.parse import urlsplit
 
 def _load_dotenv(dotenv_path: str | Path = ".env") -> None:
     """Simple .env loader: reads KEY=VALUE lines into os.environ if not set."""
@@ -39,6 +40,11 @@ ADMIN_IDS = [int(x.strip()) for x in _admin_ids.split(",") if x.strip()]
 # Bot configuration
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 BOT_ID = os.getenv("BOT_ID", "")
+MINI_APP_URL = os.getenv("MINI_APP_URL", "").strip()
+if MINI_APP_URL:
+    mini_app_url = urlsplit(MINI_APP_URL)
+    if mini_app_url.scheme != "https" or not mini_app_url.hostname or mini_app_url.fragment:
+        raise ValueError("MINI_APP_URL must be a public HTTPS URL without a fragment")
 
 # ============================================================
 # MULTI-SERVER CONFIGURATION

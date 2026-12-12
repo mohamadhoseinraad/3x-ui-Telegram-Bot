@@ -5,6 +5,7 @@ A bot for managing VPN services through Telegram
 import logging
 import math
 import random
+import re
 import string
 import time
 import uuid
@@ -19,7 +20,7 @@ from telegram.ext import (
     MessageHandler,
     filters
 )
-from telegram import MenuButtonCommands
+from telegram import MenuButtonCommands, MenuButtonWebApp, WebAppInfo
 
 
 from client_management import (
@@ -31,8 +32,7 @@ from client_management import (
     handle_assign_client_message,
     pick_assign_user,
 )
-from config import BOT_TOKEN, ADMIN_IDS, BOT_ID, IPDOMAIN, PORT, VLESS_TEXT, SUB_PORT, SUB_PATH, HOST, SNI, DB_FILE, \
-    ALLOW_BUY, get_payment_msg, DOMAIN
+from config import BOT_TOKEN, ADMIN_IDS, BOT_ID, DB_FILE, MINI_APP_URL, ALLOW_BUY, get_payment_msg
 from database import (
     init_db, get_or_create_user, get_user_configs, save_new_config,
     update_config_active_status, get_client_id_by_email,
@@ -63,6 +63,7 @@ from menus import (
 from xui_api import (ClientCreationUncertain, get_client_status, create_client, extend_client,
     get_all_clients_multi_server, _legacy_delete_client)
 from notification_service import start_notification_service
+from service_links import generate_sub_link, generate_vless_link
 from plan_expiry import parse_plan_expiry, plan_expiry_label, plan_expiry_ms
 
 # Configure logging
@@ -89,35 +90,6 @@ def _resolve_server_id(context, user_id):
 def random_suffix(length=6):
     """Generate a random suffix for email addresses"""
     return ''.join(random.choices(string.ascii_lowercase + string.digits, k=length))
-
-def generate_vless_link(client_id, email, server_id=None):
-    """Generate a VLESS link for the client using the correct server's settings."""
-    srv = get_server(server_id) if server_id else None
-    if srv:
-        host = srv.get('host') or HOST or IPDOMAIN or DOMAIN
-        port = srv.get('port') or PORT
-        vless_text = srv.get('vless_text') or VLESS_TEXT
-    else:
-        host, port, vless_text = HOST or IPDOMAIN or DOMAIN, PORT, VLESS_TEXT
-
-    return (
-        f"vless://{client_id}@{host}:{port}"
-        f"?{vless_text}"
-        f"#{email}"
-    )
-
-
-def generate_sub_link(sub_id, server_id=None):
-    """Generate a subscription link using the correct server's settings."""
-    srv = get_server(server_id) if server_id else None
-    if srv:
-        host = srv.get('host') or HOST or IPDOMAIN or DOMAIN
-        sub_port = srv.get('sub_port') or SUB_PORT
-        sub_path = srv.get('sub_path') or SUB_PATH
-    else:
-        host, sub_port, sub_path = HOST or IPDOMAIN or DOMAIN, SUB_PORT, SUB_PATH
-
-    return f"https://{host}:{sub_port}/{sub_path}/{sub_id}"
 
 def _parse_plan_gb(plan_name):
     """Extract the plan size in GB from a plan name."""
@@ -425,6 +397,10 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     get_or_create_user(user.id, user.username, user.first_name, user.last_name, referrer_user_id=referrer_user_id)
 
+    if update.effective_chat.type == "private" and context.args:
+        if await handle_mini_app_start(update, context, context.args[0]):
+            return
+
     welcome_message = (
         "گزینه مورد نظر را انتخاب کنید\n"
         "این سرویس به تازگی راه اندازی شده است و درحال حاضر صرفا جهت تست قرار داده شده.\n"
@@ -433,7 +409,61 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if referrer_user_id:
         welcome_message += "\n\nدعوت شما ثبت شد و در اولین خرید این کاربر، پورسانت به کیف پول شما اضافه می‌شود."
 
-    await update.message.reply_text(welcome_message, reply_markup=get_main_menu_keyboard())
+    mini_app_url = MINI_APP_URL if update.effective_chat.type == "private" else ""
+    await update.message.reply_text(welcome_message, reply_markup=get_main_menu_keyboard(mini_app_url))
+
+
+async def handle_mini_app_start(update, context, action):
+    """Resume a Mini App action in the chat without submitting an order."""
+    commands = {"mini_wallet": wallet_command, "mini_support": support_command}
+    if action in commands:
+        await commands[action](update, context)
+        return True
+
+    if action == "mini_services":
+        configs = get_user_configs(update.effective_user.id)
+        await update.message.reply_text(
+            "لطفاً سرویس مورد نظر را انتخاب کنید:" if configs else "سرویسی برای شما یافت نشد.",
+            reply_markup=get_configs_keyboard(configs),
+        )
+        return True
+
+    match = re.fullmatch(r"mini_(offer|gift)_([0-9]{1,19})_([0-9]{1,19})", action)
+    if not match:
+        return False
+
+    kind, ref, plan_id = match.groups()
+    button_text = "مشاهده روش‌های پرداخت" if kind == "offer" else "درخواست هدیه"
+    await update.message.reply_text(
+        "برای ادامه، گزینه زیر را انتخاب کنید.",
+        reply_markup=InlineKeyboardMarkup([
+            [InlineKeyboardButton(button_text, callback_data=f"mini_{kind}_{ref}_{plan_id}")],
+            *get_back_to_main_button(),
+        ]),
+    )
+    return True
+
+
+async def handle_mini_app_plan(query, data, user_id, context):
+    match = re.fullmatch(r"mini_(offer|gift)_([0-9]{1,19})_([0-9]{1,19})", data)
+    if not match or query.message is None or query.message.chat.type != "private":
+        return
+
+    kind, ref, plan_id = match.groups()
+    server = next((srv for srv in get_all_servers() if str(srv["server_ref"]) == ref), None)
+    if server is None:
+        await query.edit_message_text(
+            "این سرور در دسترس نیست.",
+            reply_markup=InlineKeyboardMarkup(get_back_to_main_button()),
+        )
+        return
+
+    context.user_data["selected_server_id"] = server["server_id"]
+    callback_data = f"{kind}_{ref}_{plan_id}"
+    if kind == "offer":
+        await handle_plan_selection(query, callback_data, user_id, context)
+    else:
+        await handle_free_trial(query, callback_data, user_id, context)
 
 
 async def referral_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -562,6 +592,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await handle_extend_selection(query, data, user_id, context)
     elif data.startswith("status_"):
         await handle_show_status(query, data[7:], user_id)
+    elif data.startswith(("mini_offer_", "mini_gift_")):
+        await handle_mini_app_plan(query, data, user_id, context)
     elif data.startswith(("plan_", "offer_")):
         await handle_plan_selection(query, data, user_id, context)
     elif data.startswith(("free_", "gift_")):
@@ -637,7 +669,11 @@ async def prompt_wallet_topup_amount(query, context: ContextTypes.DEFAULT_TYPE):
 
 async def prompt_payment_method(query, context: ContextTypes.DEFAULT_TYPE, order):
     """Ask the user to choose between wallet and direct payment."""
-    context.user_data['pending_order'] = order
+    _clear_payment_context(context)
+    context.user_data['pending_order'] = {
+        **order,
+        'payment_message': (query.message.chat_id, query.message.message_id),
+    }
     server_id = order.get('server_id')
     srv = get_server(server_id) if server_id else None
     server_info = f"\n🖥️ سرور: {srv['name']}" if srv else ""
@@ -941,7 +977,8 @@ async def handle_free_trial(query, data, user_id, context: ContextTypes.DEFAULT_
 async def handle_payment_method_choice(query, data, user_id, context: ContextTypes.DEFAULT_TYPE):
     """Handle wallet or direct payment selection for a pending order."""
     order = context.user_data.get('pending_order')
-    if not order:
+    payment_message = (query.message.chat_id, query.message.message_id)
+    if not order or order.get('payment_message', payment_message) != payment_message:
         await query.edit_message_text(
             "اطلاعات پرداخت یافت نشد.",
             reply_markup=InlineKeyboardMarkup(get_back_to_main_button())
@@ -3132,9 +3169,16 @@ async def set_bot_commands(application):
     ])
 
 async def set_chat_menu_button(application):
-    await application.bot.set_chat_menu_button(
-        menu_button=MenuButtonCommands()
+    menu_button = (
+        MenuButtonWebApp(text="پنل سرویس‌ها", web_app=WebAppInfo(url=MINI_APP_URL))
+        if MINI_APP_URL else MenuButtonCommands()
     )
+    await application.bot.set_chat_menu_button(menu_button=menu_button)
+
+
+async def configure_bot(application):
+    await set_bot_commands(application)
+    await set_chat_menu_button(application)
 
 async def handle_server_selection(query, data, user_id, context):
     """Store the user's server choice and proceed to plans or gift."""
@@ -3162,8 +3206,7 @@ def main():
     application = (
         ApplicationBuilder()
         .token(BOT_TOKEN)
-        .post_init(set_bot_commands)
-        .post_init(set_chat_menu_button)
+        .post_init(configure_bot)
         .build()
     )
 

@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% block head %}
+  <link rel="stylesheet" href="{{ url_for('static', filename='mini_app.css') }}">
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script defer src="{{ url_for('static', filename='mini_app.js') }}"></script>
+{% endblock %}
+{% block header %}{% endblock %}
+{% block content %}
+<div class="mini-app" id="mini-app"
+     data-dashboard-url="{{ url_for('mini_app_dashboard', lang=lang) }}"
+     data-loading="{{ t('mini_loading') }}"
+     data-open-in-telegram="{{ t('mini_open_in_telegram') }}"
+     data-expired="{{ t('mini_expired') }}"
+     data-error="{{ t('mini_error') }}"
+     data-service-missing="{{ t('mini_service_missing') }}"
+     data-copied="{{ t('mini_copied') }}"
+     data-copy-failed="{{ t('mini_copy_failed') }}">
+  <header class="mini-header">
+    <h1>{{ t('mini_title') }}</h1>
+    <a class="mini-language" href="{{ url_for('mini_app_home', lang='en' if lang == 'fa' else 'fa') }}"
+       lang="{{ 'en' if lang == 'fa' else 'fa' }}">{{ 'English' if lang == 'fa' else 'فارسی' }}</a>
+  </header>
+  <p id="mini-status" role="status">{{ t('mini_loading') }}</p>
+  <button type="button" id="mini-retry" class="mini-action" hidden>{{ t('mini_retry') }}</button>
+  <a id="mini-open-bot" class="mini-action" href="{{ bot_url }}" hidden>{{ t('mini_open_bot') }}</a>
+  <div id="mini-content"></div>
+  <span id="mini-copy-status" role="status"></span>
+  <noscript>{{ t('mini_scripts_required') }}</noscript>
+</div>
+{% endblock %}

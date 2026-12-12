@@ -1,6 +1,6 @@
 services:
   web:
-    image: ghcr.io/mohamadhoseinraad/3x-ui-telegram-bot:latest
+    image: ${BOT_IMAGE:-ghcr.io/mohamadhoseinraad/3x-ui-telegram-bot:latest}
     command: ["start-web"]
     env_file:
       - .env
@@ -13,12 +13,26 @@ services:
     restart: unless-stopped
 
   bot:
-    image: ghcr.io/mohamadhoseinraad/3x-ui-telegram-bot:latest
+    image: ${BOT_IMAGE:-ghcr.io/mohamadhoseinraad/3x-ui-telegram-bot:latest}
     command: ["start-bot"]
     env_file:
       - .env
     environment:
       DB_FILE: /data/xui_bot_.db
+    volumes:
+      - bot_data:/data
+    restart: unless-stopped
+
+  mini-app:
+    image: ${BOT_IMAGE:-ghcr.io/mohamadhoseinraad/3x-ui-telegram-bot:latest}
+    profiles: ["mini-app"]
+    command: ["gunicorn", "--bind", "0.0.0.0:5501", "--workers", "2", "--timeout", "50", "mini_app:create_app()"]
+    env_file:
+      - .env
+    environment:
+      DB_FILE: /data/xui_bot_.db
+    ports:
+      - "127.0.0.1:5501:5501"
     volumes:
       - bot_data:/data
     restart: unless-stopped

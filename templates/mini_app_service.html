@@ -1,0 +1,21 @@
+{% if status %}
+  <dl class="mini-stats">
+    <div><dt>{{ t('status') }}</dt><dd>{{ t('mini_active' if status.is_active else 'mini_inactive') }}</dd></div>
+    <div><dt>{{ t('remaining') }}</dt><dd>{{ '%g'|format(status.remaining_gb) }} / {{ '%g'|format(status.total_gb) }} {{ t('mini_gb') }}</dd></div>
+    {% if expiry %}<div><dt>{{ t('expiry') }}</dt><dd><bdi>{{ expiry }}</bdi></dd></div>{% endif %}
+  </dl>
+{% elif manual %}
+  <p>{{ t('mini_manual_service') }}</p>
+  {% if expiry %}<p>{{ t('expiry') }} <bdi>{{ expiry }}</bdi></p>{% endif %}
+{% else %}
+  <p>{{ t('mini_usage_unavailable') }}</p>
+{% endif %}
+{% for link, label in [(vless, 'mini_config_link'), (subscription, 'mini_subscription_link')] %}
+  {% if link %}
+    <div class="mini-copy">
+      <label>{{ t(label) }}<input readonly dir="ltr" value="{{ link }}"></label>
+      <button type="button" class="mini-action" data-copy
+              aria-label="{{ t('mini_copy_label', label=t(label)) }}">{{ t('mini_copy') }}</button>
+    </div>
+  {% endif %}
+{% endfor %}

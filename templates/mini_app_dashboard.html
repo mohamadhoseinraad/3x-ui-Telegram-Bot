@@ -1,0 +1,56 @@
+<section class="card mini-wallet" aria-labelledby="mini-balance-heading">
+  <div>
+    <h2 id="mini-balance-heading">{{ t('mini_balance') }}</h2>
+    <p class="mini-wallet-amount">{{ '{:,.2f}'.format(balance).rstrip('0').rstrip('.') }} <small>{{ t('mini_toman') }}</small></p>
+  </div>
+  <a class="mini-action" href="{{ bot_url }}?start=mini_wallet">{{ t('mini_top_up') }}</a>
+</section>
+<nav class="mini-nav" aria-label="{{ t('mini_title') }}">
+  <a href="#mini-services">{{ t('mini_services') }}</a>
+  <a href="#mini-plans">{{ t('mini_plans') }}</a>
+  <a href="{{ bot_url }}?start=mini_support">{{ t('support') }}</a>
+</nav>
+<section id="mini-services">
+  <header class="mini-section-header">
+    <h2>{{ t('mini_services') }}</h2>
+    {% if services %}
+      <a href="{{ bot_url }}?start=mini_services">{{ t('mini_renew') }}</a>
+    {% endif %}
+  </header>
+  {% for service in services %}
+    <details class="card mini-service"
+             data-service-url="{{ url_for('mini_app_service', config_id=service.config_id, lang=lang) }}">
+      <summary>
+        <span><bdi>{{ service.email }}</bdi><small>{{ service.server_name or t('mini_unknown_server') }}</small></span>
+        <span class="mini-quota">{{ '%g'|format(service.total_gb or 0) }} {{ t('mini_gb') }}</span>
+      </summary>
+      <div class="mini-service-content"></div>
+    </details>
+  {% else %}
+    <p class="card">{{ t('no_services') }}</p>
+  {% endfor %}
+</section>
+<section id="mini-plans">
+  <header class="mini-section-header"><h2>{{ t('mini_plans') }}</h2></header>
+  {% for server_name, plans in catalog %}
+    <section class="card mini-server">
+      <h3><bdi>{{ server_name }}</bdi></h3>
+      <div class="mini-plan-grid">
+        {% for plan in plans %}
+          <article class="mini-plan">
+            <h4><bdi>{{ plan.name }}</bdi></h4>
+            <p>{{ '%g'|format(plan.gb) }} {{ t('mini_gb') }} ·
+              {{ t('mini_days', days=plan.days) if plan.days else t('mini_until', date=plan.expiry_rule) }}</p>
+            <strong>
+              {% if plan.kind == 'gift' %}{{ t('mini_gift') }}
+              {% else %}{{ '{:,.2f}'.format(plan.price).rstrip('0').rstrip('.') }} {{ t('mini_toman') }}{% endif %}
+            </strong>
+            <a class="mini-action" href="{{ bot_url }}?start={{ plan.start }}">{{ t('mini_continue_bot') }}</a>
+          </article>
+        {% endfor %}
+      </div>
+    </section>
+  {% else %}
+    <p class="card">{{ t('mini_no_plans') }}</p>
+  {% endfor %}
+</section>

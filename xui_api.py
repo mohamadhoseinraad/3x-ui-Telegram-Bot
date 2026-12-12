@@ -110,10 +110,10 @@ def get_client_status(server_id, email):
     if not session or not srv:
         return None
 
-    response = session.get(f"{srv['url']}/panel/api/inbounds/getClientTraffics/{email}")
+    response = session.get(f"{srv['url']}/panel/api/inbounds/getClientTraffics/{email}", timeout=10)
     if response.status_code == 401:
         if login_to_xui(server_id, force=True):
-            response = session.get(f"{srv['url']}/panel/api/inbounds/getClientTraffics/{email}")
+            response = session.get(f"{srv['url']}/panel/api/inbounds/getClientTraffics/{email}", timeout=10)
         else:
             return None
 

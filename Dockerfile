@@ -9,7 +9,7 @@ WORKDIR /app
 COPY requirements-web.txt /app/requirements-web.txt
 
 RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir -r /app/requirements-web.txt schedule
+    && pip install --no-cache-dir -r /app/requirements-web.txt schedule gunicorn
 
 COPY . /app
 RUN printf '%s\n' '#!/bin/sh' 'exec python /app/app.py "$@"' > /usr/local/bin/start-web \

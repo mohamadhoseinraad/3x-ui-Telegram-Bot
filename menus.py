@@ -4,7 +4,7 @@ Menu structures and keyboard layouts for the Telegram bot
 import math
 import time
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from database import DEFAULT_VPN_PLANS, get_vpn_plans
 from plan_expiry import plan_expiry_label, plan_expiry_ms
 
@@ -93,15 +93,18 @@ def get_vpn_extend_plans_keyboard(email, plans):
     return keyboard
 
 # Main menu keyboard
-def get_main_menu_keyboard():
-    return InlineKeyboardMarkup([
+def get_main_menu_keyboard(mini_app_url=""):
+    keyboard = [
         [InlineKeyboardButton("خرید سرویس", callback_data="buy_service")],
         [InlineKeyboardButton("دعوت از دوستان", callback_data="referral_info")],
         [InlineKeyboardButton("💰 کیف پول", callback_data="wallet_menu")],
         [InlineKeyboardButton("🎁 سرویس هدیه و تست ", callback_data="buy_service_gift")],
         [InlineKeyboardButton("مشاهده وضعیت سرویس", callback_data="check_status")],
         [InlineKeyboardButton("🔧 پشتیبانی", callback_data="support")]
-    ])
+    ]
+    if mini_app_url:
+        keyboard.insert(0, [InlineKeyboardButton("پنل سرویس‌ها", web_app=WebAppInfo(url=mini_app_url))])
+    return InlineKeyboardMarkup(keyboard)
 
 # Support menu keyboard
 def get_support_keyboard():
