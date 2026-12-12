@@ -3,11 +3,12 @@ VPN Telegram Bot
 A bot for managing VPN services through Telegram
 """
 import logging
+import math
 import random
 import string
 import time
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -34,7 +35,7 @@ from config import BOT_TOKEN, ADMIN_IDS, BOT_ID, IPDOMAIN, PORT, VLESS_TEXT, SUB
     ALLOW_BUY, get_payment_msg, DOMAIN
 from database import (
     init_db, get_or_create_user, get_user_configs, save_new_config,
-    update_config_active_status, get_client_id_by_email, check_trial_usage,
+    update_config_active_status, get_client_id_by_email,
     save_payment_request, get_all_users, get_wallet_balance, adjust_wallet_balance,
     create_ticket, add_ticket_message, close_ticket, update_ticket_status, verify_ticket_access,
     get_formatted_user_tickets, get_ticket_conversation, get_payment_record, update_payment_status,
@@ -45,7 +46,11 @@ from database import (
     toggle_server_active, get_server_for_config, get_user_configs_with_server,
     add_payment_card, get_active_payment_cards, get_all_payment_cards, toggle_payment_card, delete_payment_card
 )
-from database import get_vpn_plans, save_vpn_plan, delete_vpn_plan
+from database import (
+    get_vpn_plans, save_vpn_plan, delete_vpn_plan,
+    reserve_gift_claim, release_gift_claim, set_server_plan_active, update_vpn_plan, update_plan_active,
+    get_manual_config_expiry, fulfill_manual_payment, reject_gift_request,
+)
 from menus import (
     build_vpn_plans, get_main_menu_keyboard, get_free_trial_keyboard, get_vpn_plans_keyboard,
     get_back_to_main_button, get_configs_keyboard, get_config_status_keyboard,
@@ -55,9 +60,10 @@ from menus import (
     get_admin_server_fields_keyboard, get_admin_extend_server_keyboard,
     get_admin_cards_keyboard, get_admin_card_actions_keyboard
 )
-from xui_api import (get_client_status, create_client, extend_client,
+from xui_api import (ClientCreationUncertain, get_client_status, create_client, extend_client,
     get_all_clients_multi_server, _legacy_delete_client)
 from notification_service import start_notification_service
+from plan_expiry import parse_plan_expiry, plan_expiry_label, plan_expiry_ms
 
 # Configure logging
 logging.basicConfig(level=logging.INFO,
@@ -72,8 +78,9 @@ def _resolve_server_id(context, user_id):
       2. First active server from DB
     """
     sid = context.user_data.get('selected_server_id')
-    if sid and get_server(sid):
-        return sid
+    if sid:
+        server = get_server(sid)
+        return sid if server and server['is_active'] else None
     servers = get_active_servers()
     if servers:
         return servers[0][0]
@@ -195,7 +202,8 @@ def _parse_referrer_arg(args):
     return referrer_user_id if referrer_user_id > 0 else None
 
 
-def _build_order(kind, label, gb, amount, back_callback, email=None, client_id=None, plan_key=None, server_id=None):
+def _build_order(kind, label, gb, amount, back_callback, email=None, client_id=None,
+                 plan_key=None, server_id=None, expiry_rule=None):
     """Store the pending purchase or extension request in user_data."""
     return {
         'kind': kind,
@@ -207,6 +215,7 @@ def _build_order(kind, label, gb, amount, back_callback, email=None, client_id=N
         'client_id': client_id,
         'plan_key': plan_key,
         'server_id': server_id,
+        'expiry_rule': expiry_rule,
     }
 
 
@@ -231,6 +240,9 @@ async def _send_payment_notification(context: ContextTypes.DEFAULT_TYPE, payment
     amount_text = _format_wallet_amount(order.get('amount', 0))
     gb_text = _format_wallet_amount(order.get('gb', 0))
     payment_label = 'شارژ کیف پول' if payment_type == 'wallet_topup' else 'پرداخت سرویس'
+    if payment_type == 'gift':
+        payment_label = 'هدیه سرور دستی'
+    expiry_info = f"\nاعتبار: {plan_expiry_label(order['expiry_rule'])}" if order.get('expiry_rule') else ''
 
     caption = (
         f"درخواست {payment_label}:\n"
@@ -238,7 +250,7 @@ async def _send_payment_notification(context: ContextTypes.DEFAULT_TYPE, payment
         f"پلن: {order['label']}\n"
         f"حجم: {gb_text} گیگ\n"
         f"مبلغ: {_format_price_toman(order.get('amount', 0))}"
-        f"{extension_info}\n"
+        f"{extension_info}{expiry_info}\n"
         f"شناسه پرداخت: {payment_id}"
     )
 
@@ -292,6 +304,10 @@ async def _fulfill_order_with_wallet(query, user_id, context, order):
 
     try:
         srv = get_server(server_id)
+        if not srv or not srv['is_active']:
+            raise ValueError("این سرور غیرفعال است.")
+        expiry_rule = order.get('expiry_rule')
+        expiry_time = plan_expiry_ms(expiry_rule, policy)
         is_manual = srv and srv.get('type') == 'manual'
 
         # IF SERVER IS MANUAL: Queue the order instead of instant generation
@@ -301,7 +317,8 @@ async def _fulfill_order_with_wallet(query, user_id, context, order):
                 user_id, order['label'], "text:پرداخت از کیف پول",
                 payment_type=order['kind'], amount=cost,
                 target_email=order.get('email'), target_client_id=order.get('client_id'),
-                plan_key=order.get('plan_key'), plan_gb=order.get('gb'), server_id=server_id
+                plan_key=order.get('plan_key'), plan_gb=order.get('gb'), server_id=server_id,
+                expiry_rule=expiry_rule,
             )
             await _send_payment_notification(context, payment_id, query.from_user, order, "text:پرداخت از کیف پول",
                                              order['kind'])
@@ -324,7 +341,8 @@ async def _fulfill_order_with_wallet(query, user_id, context, order):
             if policy['max_config_gb'] > 0 and status['total_gb'] + plan_gb > policy['max_config_gb']:
                 raise Exception(f"تمدید از محدودیت {policy['max_config_gb']} گیگابایت بیشتر می‌شود")
 
-            success, error_msg = extend_client(server_id, email, client_id, plan_gb, policy['global_expiry_time_ms'])
+            expiry_time = plan_expiry_ms(expiry_rule, policy, current_expiry_ms=status.get('expiry_time_ms') or 0)
+            success, error_msg = extend_client(server_id, email, client_id, plan_gb, expiry_time)
             if not success:
                 raise Exception(f"خطا در تمدید سرویس: {error_msg}")
 
@@ -358,8 +376,6 @@ async def _fulfill_order_with_wallet(query, user_id, context, order):
                 email = f"u{user_id}_{suffix}@vpn"
 
             total_bytes = int(round(plan_gb * (1024 ** 3)))
-            expiry_time = policy['global_expiry_time_ms']
-
             client_id, error = create_client(server_id, email, total_bytes, expiry_time)
             if error:
                 raise Exception(f"خطا در ایجاد کانفیگ: {error}")
@@ -441,6 +457,8 @@ async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("شما اجازه دسترسی به این بخش را ندارید.")
         return
 
+    context.user_data.pop('plan_form', None)
+    context.user_data.pop('awaiting_manual_config', None)
     await update.message.reply_text(
         "🔐 پنل مدیریت\n\nلطفا یک گزینه را انتخاب کنید:",
         reply_markup=get_admin_menu_keyboard()
@@ -540,13 +558,13 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await refresh_config_status(query, context)
     elif data == "extend_config":
         await show_extend_options(query, context)
-    elif data.startswith("extend_plan_"):
+    elif data.startswith(("extend_plan_", "renew_")):
         await handle_extend_selection(query, data, user_id, context)
     elif data.startswith("status_"):
         await handle_show_status(query, data[7:], user_id)
-    elif data.startswith("plan_"):
+    elif data.startswith(("plan_", "offer_")):
         await handle_plan_selection(query, data, user_id, context)
-    elif data.startswith("free_"):
+    elif data.startswith(("free_", "gift_")):
         await handle_free_trial(query, data, user_id, context)
 
     # Server selection (user side)
@@ -623,9 +641,10 @@ async def prompt_payment_method(query, context: ContextTypes.DEFAULT_TYPE, order
     server_id = order.get('server_id')
     srv = get_server(server_id) if server_id else None
     server_info = f"\n🖥️ سرور: {srv['name']}" if srv else ""
+    expiry_info = f"\nاعتبار: {plan_expiry_label(order['expiry_rule'])}" if order.get('expiry_rule') else ""
 
     await query.edit_message_text(
-        f"روش پرداخت برای {order['label']} را انتخاب کنید.{server_info}\n\n"
+        f"روش پرداخت برای {order['label']} را انتخاب کنید.{server_info}{expiry_info}\n\n"
         f"مبلغ: {_format_wallet_amount(order['amount'])}",
         reply_markup=get_payment_method_keyboard(order['back_callback'])
     )
@@ -684,14 +703,15 @@ async def handle_show_status(query, email, user_id):
     server_name = srv['name'] if srv else server_id
 
     if srv and srv.get('type') == 'manual':
+        expiry = get_manual_config_expiry(email, user_id, server_id)
+        expiry_line = f"\nانقضا: {datetime.fromtimestamp(expiry / 1000):%Y-%m-%d %H:%M}" if expiry else ""
         message = (
             f"✅ وضعیت سرویس:\n"
             f"🖥️ سرور: {server_name}\n"
             f"📧 نام: `{email}`\n\n"
-            f"⚠️ *این سرویس آمار مصرف آن به صورت خودکار قابل دریافت نیست.*"
+            f"⚠️ *این سرویس آمار مصرف آن به صورت خودکار قابل دریافت نیست.*{expiry_line}"
         )
-        reply_markup = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="check_status")]])
-        await query.edit_message_text(message, parse_mode="Markdown", reply_markup=reply_markup)
+        await query.edit_message_text(message, parse_mode="Markdown", reply_markup=get_config_status_keyboard())
         return
 
     status = get_client_status(server_id, email)
@@ -725,7 +745,7 @@ async def handle_show_status(query, email, user_id):
 async def handle_buy_service(query, user_id, context: ContextTypes.DEFAULT_TYPE = None):
     """Handle the buy service option - show server selection if multiple servers exist."""
     policy = get_service_policy()
-    servers = get_active_servers()
+    servers = [(sid, name) for sid, name in get_active_servers() if build_vpn_plans(policy, server_id=sid)]
 
     # Show server selection only if multiple servers exist AND user hasn't selected one yet
     if len(servers) > 1 and context is not None and not context.user_data.get('selected_server_id'):
@@ -755,18 +775,25 @@ async def handle_buy_service(query, user_id, context: ContextTypes.DEFAULT_TYPE 
         val = int(max_config_gb) if float(max_config_gb).is_integer() else max_config_gb
         max_config_label = f"{val} گیگ"
 
-    keyboard = get_vpn_plans_keyboard(policy) + get_back_to_main_button()
+    plans = build_vpn_plans(policy, server_id=server_id) if srv and srv['is_active'] else {}
+    keyboard = get_vpn_plans_keyboard(plans, srv['server_ref']) if plans else []
+    keyboard += get_back_to_main_button()
     reply_markup = InlineKeyboardMarkup(keyboard)
 
     await query.edit_message_text(
-        f"{server_info}لطفاً پلن مورد نظر خود را انتخاب کنید.\n هر کانفیگ حداکثر به مقدار {max_config_label} قابل شارژ است",
+        f"{server_info}لطفاً پلن مورد نظر خود را انتخاب کنید.\n هر کانفیگ حداکثر به مقدار {max_config_label} قابل شارژ است"
+        if plans else "در حال حاضر پلن خرید فعالی در دسترس نیست.",
         reply_markup=reply_markup,
     )
 
 
 async def handle_buy_service_gift(query, user_id, context: ContextTypes.DEFAULT_TYPE = None):
     """Handle the buy gift service option - show server selection if multiple servers exist."""
-    servers = get_active_servers()
+    policy = get_service_policy()
+    servers = [
+        (sid, name) for sid, name in get_active_servers()
+        if build_vpn_plans(policy, server_id=sid, kind='gift')
+    ]
 
     # Show server selection if multiple servers exist and not yet chosen
     if len(servers) > 1 and context is not None and not context.user_data.get('selected_server_id'):
@@ -789,10 +816,12 @@ async def handle_buy_service_gift(query, user_id, context: ContextTypes.DEFAULT_
     srv = get_server(server_id) if server_id else None
     server_info = f"🖥️ سرور: {srv['name']}\n\n" if srv else ""
 
-    keyboard = get_free_trial_keyboard() + get_back_to_main_button()
+    plans = build_vpn_plans(policy, server_id=server_id, kind='gift') if srv and srv['is_active'] else {}
+    keyboard = get_free_trial_keyboard(plans, srv['server_ref']) if plans else []
+    keyboard += get_back_to_main_button()
     reply_markup = InlineKeyboardMarkup(keyboard)
     await query.edit_message_text(
-        f"{server_info}لطفاً پلن هدیه مورد نظر خود را انتخاب کنید:",
+        f"{server_info}لطفاً پلن هدیه مورد نظر خود را انتخاب کنید:" if plans else "در حال حاضر پلن هدیه فعالی در دسترس نیست.",
         reply_markup=reply_markup
     )
 
@@ -812,8 +841,15 @@ async def handle_plan_selection(query, plan_data, user_id, context: ContextTypes
         return
 
     policy = get_service_policy()
-    plan_key = plan_data[len("plan_"):]
-    plan = build_vpn_plans(policy).get(plan_key)
+    server_id = _resolve_server_id(context, user_id)
+    srv = get_server(server_id) if server_id else None
+    plans = build_vpn_plans(policy, server_id=server_id) if srv else {}
+    if plan_data.startswith('offer_'):
+        plan = next(
+            (p for p in plans.values() if plan_data == f"offer_{srv['server_ref']}_{p['plan_id']}"), None
+        )
+    else:
+        plan = plans.get(plan_data.removeprefix('plan_'))
     if not plan:
         reply_markup = InlineKeyboardMarkup(get_back_to_main_button())
         await query.edit_message_text("پلن نامعتبر است.", reply_markup=reply_markup)
@@ -827,101 +863,79 @@ async def handle_plan_selection(query, plan_data, user_id, context: ContextTypes
         )
         return
 
-    server_id = _resolve_server_id(context, user_id)
-    if not server_id:
-        await query.edit_message_text(
-            "تمام سرور ها غیر فعال اند.",
-            reply_markup=InlineKeyboardMarkup(get_back_to_main_button())
-        )
-        return
-
     order = _build_order(
         'service', plan['name'], plan['gb'], plan['price'],
-        'buy_service', plan_key=plan_key
+        'buy_service', plan_key=plan['plan_key'], server_id=server_id, expiry_rule=plan['expiry_rule'],
     )
-    order['server_id'] = server_id
     await prompt_payment_method(query, context, order)
 
 async def handle_free_trial(query, data, user_id, context: ContextTypes.DEFAULT_TYPE):
-    """Handle the free trial option"""
-    keyboard = get_back_to_main_button()
-    reply_markup = InlineKeyboardMarkup(keyboard)
-
-    # Determine trial size
-    if data == "free_1gb":
-        gb_amount = 1
-    elif data == "free_5gb":
-        gb_amount = 5
-    else:
-        await query.edit_message_text("گزینه نامعتبر.", reply_markup=reply_markup)
-        return
-
-    # Check if user has already used this trial
-    if check_trial_usage(user_id, gb_amount):
-        await query.edit_message_text(
-            f"❗ شما قبلاً از هدیه {gb_amount}GB استفاده کرده‌اید.",
-            reply_markup=reply_markup
-        )
-        return
-
-    # Prepare client parameters
-    client_id = str(uuid.uuid4())
-    suffix = random_suffix()
-    user = query.from_user
-
-    email = f"{user.username or 'user'}_{suffix}@free"
-    if len(email) > 50:
-        email = f"u{user_id}_{suffix}@free_{gb_amount}_gb"
-
-    total_bytes = gb_amount * 1024 ** 3
+    """Claim an active gift on the selected server."""
+    keyboard = InlineKeyboardMarkup(get_back_to_main_button())
     policy = get_service_policy()
-
-    if policy['max_config_gb'] > 0 and gb_amount > policy['max_config_gb']:
-        await query.edit_message_text(
-            f"❗ حجم این هدیه از محدودیت {policy['max_config_gb']}GB بیشتر است.",
-            reply_markup=reply_markup
-        )
+    server_id = _resolve_server_id(context, user_id)
+    server = get_server(server_id) if server_id else None
+    if not server:
+        await query.edit_message_text("سرور فعالی انتخاب نشده است.", reply_markup=keyboard)
         return
 
-    # Set expiry time based on trial type
-    expiry_time = policy['global_expiry_time_ms']
+    gifts = build_vpn_plans(policy, server_id=server_id, kind='gift')
+    legacy_gifts = {"free_1gb": "gift_legacy_1gb", "free_5gb": "gift_legacy_5gb"}
+    if data in legacy_gifts:
+        plan = gifts.get(legacy_gifts[data])
+    else:
+        plan = next(
+            (p for p in gifts.values() if data == f"gift_{server['server_ref']}_{p['plan_id']}"), None
+        )
+    if not plan:
+        await query.edit_message_text("این هدیه در سرور انتخاب‌شده فعال نیست.", reply_markup=keyboard)
+        return
 
+    gb = float(plan['gb'])
+    if policy['max_config_gb'] > 0 and gb > policy['max_config_gb']:
+        await query.edit_message_text("حجم این هدیه بیشتر از سقف مجاز است.", reply_markup=keyboard)
+        return
+
+    expiry_time = plan_expiry_ms(plan['expiry_rule'], policy)
+    receipt = "text:درخواست هدیه رایگان" if server['type'] == 'manual' else None
+    reserved, payment_id = reserve_gift_claim(user_id, plan, server_id, manual_receipt=receipt)
+    if not reserved:
+        await query.edit_message_text("شما قبلاً این هدیه را در این سرور دریافت یا درخواست کرده‌اید.", reply_markup=keyboard)
+        return
+
+    provisioned = payment_id is not None
     try:
-        server_id = _resolve_server_id(context, user_id)
-        if not server_id:
-            raise Exception("سروری موجود نیست")
-
-        srv = get_server(server_id)
-        if srv and srv.get('type') == 'manual':
-            await query.edit_message_text(
-                "❌ دریافت هدیه روی این سرورامکان‌پذیر نیست.",
-                reply_markup=reply_markup
+        if payment_id is not None:
+            order = _build_order(
+                'gift', plan['name'], gb, 0, 'buy_service_gift',
+                plan_key=plan['plan_key'], server_id=server_id, expiry_rule=plan['expiry_rule'],
             )
+            await _send_payment_notification(context, payment_id, query.from_user, order, receipt, 'gift')
+            await query.edit_message_text("درخواست هدیه برای ادمین ارسال شد.", reply_markup=keyboard)
             return
 
-        client_id, error = create_client(server_id, email, total_bytes, expiry_time)
-        if error:
-            raise Exception(error)
-
-        save_new_config(user_id, email, client_id, gb_amount, server_id=server_id)
+        email = f"u{user_id}_{random_suffix()}@gift"
+        client_id, error = create_client(
+            server_id, email, int(round(gb * 1024 ** 3)), expiry_time, require_confirmed_result=True
+        )
+        if error or not client_id:
+            raise RuntimeError(error or "No client ID returned")
+        provisioned = True
+        save_new_config(user_id, email, client_id, gb, server_id=server_id)
         vless_link = generate_vless_link(client_id, email, server_id)
-
-        srv = get_server(server_id)
-        server_name = srv['name'] if srv else ""
-
         await query.edit_message_text(
-            f"🎉 هدیه شما آماده شد!\n\n"
-            f"🖥️ سرور: {server_name}\n\n"
-            f"🔗 لینک کانفیگ:\n`{vless_link}`",
+            f"🎉 هدیه شما آماده شد!\n\n🔗 لینک کانفیگ:\n`{vless_link}`",
             parse_mode="Markdown",
-            reply_markup=reply_markup
+            reply_markup=keyboard,
         )
-    except Exception as e:
-        logger.error(f"Free trial error: {e}")
-        await query.edit_message_text(
-            "⚠️ خطا در ایجاد هدیه. لطفاً دوباره تلاش کنید.",
-            reply_markup=reply_markup
-        )
+    except ClientCreationUncertain:
+        logger.exception("Gift plan %s on server %s needs reconciliation for %s", plan['plan_id'], server_id, email)
+        await query.edit_message_text("وضعیت ساخت هدیه نامشخص است. لطفاً با پشتیبانی تماس بگیرید.", reply_markup=keyboard)
+    except Exception:
+        if not provisioned:
+            release_gift_claim(user_id, plan['plan_id'], server_id)
+        logger.exception("Could not fulfill gift plan %s on server %s", plan['plan_id'], server_id)
+        await query.edit_message_text("خطا در ایجاد هدیه. در صورت تکرار با پشتیبانی تماس بگیرید.", reply_markup=keyboard)
 
 
 async def handle_payment_method_choice(query, data, user_id, context: ContextTypes.DEFAULT_TYPE):
@@ -932,6 +946,11 @@ async def handle_payment_method_choice(query, data, user_id, context: ContextTyp
             "اطلاعات پرداخت یافت نشد.",
             reply_markup=InlineKeyboardMarkup(get_back_to_main_button())
         )
+        return
+
+    if not _order_is_available(order):
+        _clear_payment_context(context)
+        await query.edit_message_text("این پلن دیگر در دسترس نیست.", reply_markup=InlineKeyboardMarkup(get_back_to_main_button()))
         return
 
     if data == 'pay_wallet':
@@ -948,6 +967,21 @@ async def handle_payment_method_choice(query, data, user_id, context: ContextTyp
         "روش پرداخت نامعتبر است.",
         reply_markup=InlineKeyboardMarkup(get_back_to_main_button())
     )
+
+
+def _order_is_available(order):
+    server_id = order.get('server_id')
+    server = get_server(server_id) if server_id else None
+    if not server or not server['is_active']:
+        return False
+    policy = get_service_policy()
+    if order['plan_key'] not in build_vpn_plans(policy, server_id=server_id):
+        return False
+    try:
+        plan_expiry_ms(order.get('expiry_rule'), policy)
+    except ValueError:
+        return False
+    return True
 
 
 async def process_receipt_submission(update: Update, context: ContextTypes.DEFAULT_TYPE, photo_file_id=None,
@@ -987,6 +1021,10 @@ async def process_receipt_submission(update: Update, context: ContextTypes.DEFAU
 
     if context.user_data.get('awaiting_direct_receipt') and context.user_data.get('pending_order'):
         order = context.user_data['pending_order']
+        if not _order_is_available(order):
+            _clear_direct_payment_context(context)
+            await update.message.reply_text("این پلن دیگر در دسترس نیست.", reply_markup=InlineKeyboardMarkup(keyboard))
+            return
         payment_type = 'extension' if order['kind'] == 'extension' else 'service'
         payment_id = save_payment_request(
             user_id,
@@ -999,6 +1037,7 @@ async def process_receipt_submission(update: Update, context: ContextTypes.DEFAU
             plan_key=order.get('plan_key'),
             plan_gb=order.get('gb'),
             server_id=order.get('server_id'),
+            expiry_rule=order.get('expiry_rule'),
         )
         await _send_payment_notification(context, payment_id, update.effective_user, order, receipt_ref, payment_type)
 
@@ -1051,7 +1090,7 @@ async def handle_admin_extend_all(query, context, data):
 
     elif data.startswith("admin_ext_days_"):
         # Format: admin_ext_days_{server_id}_{days}
-        parts = data.replace("admin_ext_days_", "").split("_")
+        parts = data.removeprefix("admin_ext_days_").rsplit("_", 1)
         server_id = parts[0]
         day = int(parts[1])
 
@@ -1070,7 +1109,16 @@ async def handle_admin_extend_all(query, context, data):
             if server_id != 'all' and str(cfg_server_id) != str(server_id):
                 continue
 
-            success, err = extend_client(cfg_server_id, email, config_id, 0, timedelta(days=day))
+            server = get_server(cfg_server_id)
+            if not server or server['type'] == 'manual':
+                continue
+            status = get_client_status(cfg_server_id, email)
+            if not status:
+                continue
+            expiry_time = plan_expiry_ms(
+                f'{day}d', {}, current_expiry_ms=status.get('expiry_time_ms') or 0
+            )
+            success, err = extend_client(cfg_server_id, email, config_id, 0, expiry_time)
             if success:
                 update_config_total_gb(email, user_id, 0)
                 c += 1
@@ -1085,6 +1133,8 @@ async def handle_admin_callback(query, data, user_id, context: ContextTypes.DEFA
         await query.answer("دسترسی رد شد.")
         return
 
+    context.user_data.pop('plan_form', None)
+    context.user_data.pop('awaiting_manual_config', None)
     if data == "admin_pending":
         await show_pending_approvals(query)
     elif query.data.startswith("admin_users") or query.data.startswith("show_all_users"):
@@ -1174,11 +1224,11 @@ async def handle_admin_callback(query, data, user_id, context: ContextTypes.DEFA
         context.user_data['admin_assign_server_id'] = server_id
 
         policy = get_service_policy()
-        plans = build_vpn_plans(policy)
+        plans = build_vpn_plans(policy, server_id=server_id)
         keyboard = []
         for plan_key, plan in plans.items():
-            label = f"{plan['name']} | {plan['gb']:g} گیگ"
-            keyboard.append([InlineKeyboardButton(label, callback_data=f"admin_assign_plan_{plan_key}")])
+            label = f"{plan['name']} | {plan['gb']:g} گیگ | {plan_expiry_label(plan['expiry_rule'])}"
+            keyboard.append([InlineKeyboardButton(label, callback_data=f"admin_assign_plan_{plan['plan_id']}")])
         keyboard.append([InlineKeyboardButton("🔙 لغو", callback_data="admin_menu")])
 
         await query.edit_message_text("لطفاً پلن مورد نظر را برای این کاربر انتخاب کنید:",
@@ -1189,14 +1239,16 @@ async def handle_admin_callback(query, data, user_id, context: ContextTypes.DEFA
         target_uid = context.user_data.get('admin_assign_target_uid')
         server_id = context.user_data.get('admin_assign_server_id')
 
-        if not target_uid or not server_id:
+        server = get_server(server_id) if server_id else None
+        if not target_uid or not server or not server['is_active'] or server['type'] == 'manual':
             await query.edit_message_text("❌ اطلاعات نشست منقضی شده است. لطفا دوباره تلاش کنید.",
                                           reply_markup=InlineKeyboardMarkup(
                                               [[InlineKeyboardButton("🔙 بازگشت", callback_data="admin_menu")]]))
             return
 
         policy = get_service_policy()
-        plan = build_vpn_plans(policy).get(plan_key)
+        plans = build_vpn_plans(policy, server_id=server_id)
+        plan = next((p for p in plans.values() if str(p['plan_id']) == plan_key), None) or plans.get(plan_key)
         if not plan:
             await query.edit_message_text("❌ پلن نامعتبر.", reply_markup=InlineKeyboardMarkup(
                 [[InlineKeyboardButton("🔙 بازگشت", callback_data="admin_menu")]]))
@@ -1208,7 +1260,7 @@ async def handle_admin_callback(query, data, user_id, context: ContextTypes.DEFA
         email = f"u{target_uid}_{suffix}@vpn"
 
         total_bytes = int(round(plan_gb * (1024 ** 3)))
-        expiry_time = policy['global_expiry_time_ms']
+        expiry_time = plan_expiry_ms(plan['expiry_rule'], policy)
 
         cid, error = create_client(server_id, email, total_bytes, expiry_time)
         if error:
@@ -1279,73 +1331,117 @@ async def show_admin_menu(query):
 
 
 async def show_admin_plans(query):
-    """Show list of VPN plans for admin management"""
-    plans = get_vpn_plans(include_inactive=True)
-    if not plans:
-        await query.edit_message_text(
-            "هیچ پلنی تعریف نشده است.",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("➕ افزودن پلن جدید", callback_data="admin_plan_add")],
-                [InlineKeyboardButton("🔙 بازگشت", callback_data="admin_menu")]
-            ])
-        )
-        return
-
+    """Show the shared catalog, including hidden plans."""
     keyboard = []
-    for p in plans:
-        key = p['plan_key']
-        label = f"{p['name']} | {p['gb']:g} گیگ | {_format_price_toman(p.get('price',0))}"
-        keyboard.append([InlineKeyboardButton(label, callback_data=f"admin_plan_edit_{key}")])
-        keyboard.append([InlineKeyboardButton("حذف", callback_data=f"admin_plan_delete_{key}")])
+    for plan in get_vpn_plans(include_inactive=True, kind=None):
+        icon = "🎁" if plan['kind'] == 'gift' else "💳"
+        state = "✅" if plan['is_active'] else "⛔"
+        label = f"{state} {icon} {plan['name']} | {plan['gb']:g} گیگ | {plan_expiry_label(plan['expiry_rule'])}"
+        keyboard.append([InlineKeyboardButton(label, callback_data=f"admin_plan_details_{plan['plan_id']}")])
 
-    keyboard.append([InlineKeyboardButton("➕ افزودن پلن جدید", callback_data="admin_plan_add")])
-    keyboard.append([InlineKeyboardButton("🔙 بازگشت", callback_data="admin_menu")])
-
+    keyboard.extend([
+        [
+            InlineKeyboardButton("➕ پلن خرید", callback_data="admin_plan_add_paid"),
+            InlineKeyboardButton("➕ پلن هدیه", callback_data="admin_plan_add_gift"),
+        ],
+        [InlineKeyboardButton("🖥️ فعال‌سازی پلن برای سرورها", callback_data="admin_servers")],
+        [InlineKeyboardButton("🔙 بازگشت", callback_data="admin_menu")],
+    ])
     await query.edit_message_text("مدیریت پلن‌ها:", reply_markup=InlineKeyboardMarkup(keyboard))
 
 
-async def handle_admin_plan_callback(query, data, context: ContextTypes.DEFAULT_TYPE):
+async def handle_admin_plan_callback(query, data, context):
     if query.from_user.id not in ADMIN_IDS:
-        await query.answer("دسترسی رد شد.")
         return
 
-    if data == "admin_plan_add":
-        # Prompt admin to send plan in format: name|gb|price
-        context.user_data['awaiting_plan_create'] = True
-        await query.edit_message_text(
-            "برای افزودن پلن، نام|گیگ|قیمت را ارسال کنید (مثال: '10GB|10|5').\n\nبرای لغو، /admin را بزنید.",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="admin_menu")]])
-        )
-        return
-
-    if data.startswith("admin_plan_delete_"):
-        plan_key = data.replace("admin_plan_delete_", "")
-        deleted = delete_vpn_plan(plan_key)
-        if deleted:
-            await query.edit_message_text(f"پلن {plan_key} حذف شد.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="admin_plans")]]))
-        else:
-            await query.edit_message_text(f"پلن {plan_key} یافت نشد.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="admin_plans")]]))
-        return
-
-    if data.startswith("admin_plan_edit_"):
-        plan_key = data.replace("admin_plan_edit_", "")
-        plan = None
-        for p in get_vpn_plans(include_inactive=True):
-            if p['plan_key'] == plan_key:
-                plan = p
-                break
-
+    action, _, value = data.removeprefix('admin_plan_').partition('_')
+    back = [InlineKeyboardButton("🔙 فهرست پلن‌ها", callback_data="admin_plans")]
+    plan = None
+    if action != 'add':
+        catalog = get_vpn_plans(include_inactive=True, kind=None)
+        plan = next((p for p in catalog if str(p['plan_id']) == value or p['plan_key'] == value), None)
         if not plan:
-            await query.edit_message_text("پلن یافت نشد.", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="admin_plans")]]))
+            await query.edit_message_text("پلن یافت نشد.", reply_markup=InlineKeyboardMarkup([back]))
             return
 
-        # Prompt admin to send new values in format: name|gb|price
-        context.user_data['awaiting_plan_edit'] = plan_key
+    if action == 'details':
+        plan_id = plan['plan_id']
+        state_label = "غیرفعال کردن در همه سرورها" if plan['is_active'] else "فعال کردن در سرورهای انتخاب‌شده"
+        keyboard = [
+            [InlineKeyboardButton("✏️ ویرایش پلن", callback_data=f"admin_plan_edit_{plan_id}")],
+            [InlineKeyboardButton(state_label, callback_data=f"admin_plan_toggle_{plan_id}")],
+        ]
+        if plan['kind'] == 'paid':
+            keyboard.append([InlineKeyboardButton("حذف پلن", callback_data=f"admin_plan_confirm_{plan_id}")])
         await query.edit_message_text(
-            f"در حال ویرایش پلن {plan_key}. لطفاً مقدار جدید را در فرمت نام|گیگ|قیمت ارسال کنید.\n\nمثال: 'Premium 10GB|10|12'",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="admin_plans")]])
+            f"{plan['name']} | {plan['gb']:g} گیگ | {plan_expiry_label(plan['expiry_rule'])}",
+            reply_markup=InlineKeyboardMarkup(keyboard + [back]),
         )
         return
+
+    if action == 'confirm' and plan['kind'] == 'paid':
+        await query.edit_message_text(
+            f"پلن «{plan['name']}» حذف شود؟",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("حذف پلن", callback_data=f"admin_plan_delete_{plan['plan_id']}")],
+                back,
+            ]),
+        )
+        return
+
+    if action == 'delete' and plan['kind'] == 'paid':
+        delete_vpn_plan(plan['plan_key'])
+        await show_admin_plans(query)
+        return
+
+    if action == 'toggle':
+        update_plan_active(plan['plan_id'], not plan['is_active'])
+        await show_admin_plans(query)
+        return
+
+    if action not in {'add', 'edit'}:
+        return
+
+    kind = plan['kind'] if plan else ('gift' if value == 'gift' else 'paid')
+    context.user_data.pop('assign_client_id', None)
+    context.user_data['plan_form'] = {'plan': plan, 'kind': kind}
+    if kind == 'gift':
+        form_format = "نام|گیگ|مدت یا تاریخ\nمثال: هدیه|2|10d"
+    else:
+        form_format = "نام|گیگ|قیمت به تومان|مدت یا تاریخ\nمثال: ویژه|10|50000|30d"
+    existing = ""
+    if plan:
+        price = f"|{plan['price']:g}" if kind == 'paid' else ""
+        expiry = plan['expiry_rule'] or get_service_policy()['global_expiry_date']
+        existing = f"\n\nمقدار فعلی: {plan['name']}|{plan['gb']:g}{price}|{expiry}"
+    await query.edit_message_text(
+        f"{form_format}\nبرای تاریخ ثابت از YYYY-MM-DD استفاده کنید.{existing}",
+        reply_markup=InlineKeyboardMarkup([back]),
+    )
+
+
+async def show_admin_server_plans(query, server):
+    server_id = server['server_id']
+    server_ref = server['server_ref']
+    keyboard = []
+    for plan in get_vpn_plans(include_inactive=True, kind=None, server_id=server_id):
+        icon = "🎁" if plan['kind'] == 'gift' else "💳"
+        state = "✅" if plan['server_active'] else "⛔"
+        paused = " (توقف سراسری)" if not plan['is_active'] else ""
+        label = f"{state} {icon} {plan['name']} | {plan['gb']:g} گیگ{paused}"
+        enabled = int(not plan['server_active'])
+        keyboard.append([
+            InlineKeyboardButton(label, callback_data=f"admin_server_offer_{server_ref}_{plan['plan_id']}_{enabled}")
+        ])
+    keyboard.extend([
+        [InlineKeyboardButton("🛠️ ایجاد یا ویرایش پلن", callback_data="admin_plans")],
+        [InlineKeyboardButton("🔙 بازگشت به سرور", callback_data=f"admin_server_edit_{server_id}")],
+    ])
+    await query.edit_message_text(
+        f"پلن‌های سرور {server['name']}\nبرای تغییر وضعیت، روی پلن بزنید.",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+    )
+
 
 async def handle_admin_server_callback(query, data, user_id, context):
     """Admin server management callbacks."""
@@ -1353,9 +1449,31 @@ async def handle_admin_server_callback(query, data, user_id, context):
         await query.answer("دسترسی رد شد.")
         return
 
+    context.user_data.pop('plan_form', None)
+    context.user_data.pop('awaiting_manual_config', None)
     if data == "admin_servers":
         await show_admin_servers(query)
 
+    elif data.startswith("admin_server_plans_"):
+        server = get_server(data.removeprefix("admin_server_plans_"))
+        if server:
+            context.user_data['admin_plan_server'] = server['server_id']
+            await show_admin_server_plans(query, server)
+        else:
+            await show_admin_servers(query)
+
+    elif data.startswith("admin_server_offer_"):
+        parts = data.removeprefix("admin_server_offer_").split("_")
+        server_id = context.user_data.get('admin_plan_server')
+        server = get_server(server_id) if server_id else None
+        if (
+            server and len(parts) == 3 and parts[0] == str(server['server_ref'])
+            and parts[1].isascii() and parts[1].isdigit() and parts[2] in {'0', '1'}
+        ):
+            set_server_plan_active(server_id, int(parts[1]), parts[2] == '1')
+            await show_admin_server_plans(query, server)
+        else:
+            await show_admin_servers(query)
 
     elif data == "admin_server_add":
 
@@ -1649,7 +1767,9 @@ async def show_pending_approvals(query, context: ContextTypes.DEFAULT_TYPE = Non
         (payment_id, user_id, plan, first_name, username, receipt_file_id,
          payment_type, amount, plan_key, plan_gb, server_id) = payment
         user_display = f"{first_name} (@{username})" if username else f"{first_name} (بدون یوزرنیم)"
-        payment_type_label = "شارژ کیف پول" if payment_type == 'wallet_topup' else "خرید سرویس"
+        payment_type_label = {
+            'wallet_topup': "شارژ کیف پول", 'extension': "تمدید سرویس", 'gift': "هدیه",
+        }.get(payment_type, "خرید سرویس")
         amount_text = _format_wallet_amount(amount)
         gb_text = _format_wallet_amount(plan_gb)
         srv = get_server(server_id) if server_id else None
@@ -1937,6 +2057,49 @@ async def handle_support_message(update: Update, context: ContextTypes.DEFAULT_T
     user_id = update.effective_user.id
     message_text = update.message.text
 
+    if user_id in ADMIN_IDS and context.user_data.get('plan_form'):
+        form = context.user_data['plan_form']
+        plan = form['plan']
+        kind = form['kind']
+        parts = [part.strip() for part in message_text.split('|')]
+        try:
+            if kind == 'gift':
+                name, gb_raw, expiry_raw = parts
+                price = 0
+            else:
+                name, gb_raw, price_raw, expiry_raw = parts
+                price = float(price_raw)
+            gb = float(gb_raw)
+            if not name or len(name) > 80 or not math.isfinite(gb) or gb <= 0 or not math.isfinite(price) or price < 0:
+                raise ValueError
+            expiry_rule = parse_plan_expiry(expiry_raw)
+            plan_expiry_ms(expiry_rule, {})
+        except ValueError:
+            await update.message.reply_text(
+                "فرمت یا مقدار نامعتبر است. حجم باید مثبت و تاریخ انقضا در آینده باشد.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 لغو", callback_data="admin_plans")]]),
+            )
+            return
+
+        if plan:
+            if not update_vpn_plan(plan['plan_id'], name, gb, price, expiry_rule):
+                context.user_data.pop('plan_form', None)
+                await update.message.reply_text("پلن دیگر وجود ندارد.")
+                return
+            result = "پلن به‌روزرسانی شد."
+        else:
+            save_vpn_plan(name, gb, price, kind=kind, expiry_rule=expiry_rule)
+            result = "پلن ایجاد شد. برای فعال‌سازی، به مدیریت سرور و بخش پلن‌های همان سرور بروید."
+        context.user_data.pop('plan_form', None)
+        await update.message.reply_text(
+            result,
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🖥️ مدیریت سرورها", callback_data="admin_servers")],
+                [InlineKeyboardButton("🔙 فهرست پلن‌ها", callback_data="admin_plans")],
+            ]),
+        )
+        return
+
     # 1. Catch Text Receipts (Transaction IDs or payment links)
     if context.user_data.get('awaiting_wallet_topup_receipt') or (
             context.user_data.get('awaiting_direct_receipt') and context.user_data.get('pending_order')):
@@ -1968,61 +2131,62 @@ async def handle_support_message(update: Update, context: ContextTypes.DEFAULT_T
         manual_data = context.user_data['awaiting_manual_config']
         config_text = message_text.strip()
 
-        p_record = manual_data['payment_record']
         payment_id = manual_data['payment_id']
+        p_record = get_payment_record(payment_id)
+        if not p_record or p_record['status'] != 'pending':
+            context.user_data.pop('awaiting_manual_config', None)
+            await update.message.reply_text("این درخواست قبلاً پردازش شده است.")
+            return
         target_user_id = p_record['user_id']
         plan_gb = float(p_record['plan_gb'] or _parse_plan_gb(p_record['plan']))
-        server_id = manual_data['srv']['server_id']
+        server_id = manual_data['server_id']
+        server = get_server(server_id)
+        if not server or server['type'] != 'manual':
+            context.user_data.pop('awaiting_manual_config', None)
+            await update.message.reply_text("تنظیمات سرور تغییر کرده است. درخواست را دوباره بررسی کنید.")
+            return
         is_extension = p_record['payment_type'] == 'extension'
+        expiry_ms = manual_data['expiry_ms']
+        if expiry_ms <= int(time.time() * 1000) or not config_text:
+            await update.message.reply_text("متن کانفیگ خالی است یا تاریخ اعتبار گذشته است.")
+            return
 
-        update_payment_status(payment_id, 'approved')
+        client_id = str(uuid.uuid4())
+        email = f"u{target_user_id}_{random_suffix()}@manual"
+        if not fulfill_manual_payment(
+            payment_id, server_id, email, client_id, expiry_ms, plan_gb, manual_data['current_expiry_ms']
+        ):
+            context.user_data.pop('awaiting_manual_config', None)
+            await update.message.reply_text("درخواست تکمیل نشد. وضعیت درخواست و سرویس را بررسی کنید.")
+            return
 
-        if is_extension:
-            email = p_record['target_email']
-            update_config_total_gb(email, target_user_id, plan_gb)
-            try:
-                await context.bot.send_message(
-                    chat_id=target_user_id,
-                    text=f"✅ درخواست تمدید شما تأیید شد!\n\nاطلاعات سرویس:\n{config_text}",
-                    parse_mode="Markdown"
-                )
-            except Exception as e:
-                logger.error(e)
-        else:
-            client_id = str(uuid.uuid4())
-            suffix = random_suffix()
-            user_identifier = p_record['username'] if p_record['username'] else str(target_user_id)
-            email = f"{user_identifier}_{suffix}@manual"
-            save_new_config(target_user_id, email, client_id, plan_gb, server_id=server_id)
+        context.user_data.pop('awaiting_manual_config', None)
+        amount = float(p_record['amount'] or 0)
+        if not is_extension and amount > 0:
+            credited, referrer_id, commission = credit_referral_bonus_if_first_service_purchase(target_user_id, amount)
+            if credited and referrer_id:
+                try:
+                    await context.bot.send_message(
+                        chat_id=referrer_id,
+                        text=f"🎉 {_format_price_toman(commission)} از اولین خرید کاربر دعوت‌شده به کیف پول شما اضافه شد.",
+                    )
+                except Exception:
+                    logger.exception("Could not notify referrer about request %s", payment_id)
 
-            # Check referral
-            amount = float(p_record['amount'] or 0)
-            if amount > 0:
-                referral_applied, referrer_user_id, commission_amount = credit_referral_bonus_if_first_service_purchase(
-                    target_user_id, amount)
-                if referral_applied and referrer_user_id:
-                    try:
-                        await context.bot.send_message(chat_id=referrer_user_id,
-                                                       text=f"🎉 دعوت شما باعث اولین خرید یک عضو جدید شد.\n{_format_price_toman(commission_amount)} به کیف پول شما اضافه شد.")
-                    except Exception:
-                        pass
-
-            try:
-                await context.bot.send_message(
-                    chat_id=target_user_id,
-                    text=f"✅ پرداخت شما تأیید شد!\n\nسرویس شما:\n`{config_text}`",
-                    parse_mode="Markdown"
-                )
-            except Exception as e:
-                logger.error(e)
-
+        title = {
+            'gift': "🎁 هدیه شما آماده شد!",
+            'extension': "✅ درخواست تمدید شما تأیید شد!",
+        }.get(p_record['payment_type'], "✅ پرداخت شما تأیید شد!")
+        try:
+            await context.bot.send_message(chat_id=target_user_id, text=f"{title}\n\n{config_text}")
+            admin_result = f"درخواست تأیید شد و اطلاعات سرویس برای کاربر {target_user_id} ارسال شد."
+        except Exception:
+            logger.exception("Could not deliver manual request %s", payment_id)
+            admin_result = f"درخواست تأیید شد. ارسال پیام به کاربر {target_user_id} ناموفق بود."
         await update.message.reply_text(
-            f"✅ کانفیگ دستی برای کاربر `{target_user_id}` ارسال شد و پرداخت تأیید گردید.",
-            parse_mode="Markdown",
-            reply_markup=InlineKeyboardMarkup(
-                [[InlineKeyboardButton("🔙 بازگشت به لیست", callback_data="admin_pending")]])
+            admin_result,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت به لیست", callback_data="admin_pending")]]),
         )
-        del context.user_data['awaiting_manual_config']
         return
     # Admin send message to specific user flow
     if user_id in ADMIN_IDS and context.user_data.get('awaiting_admin_msg_user'):
@@ -2247,47 +2411,6 @@ async def handle_support_message(update: Update, context: ContextTypes.DEFAULT_T
         update_app_settings(max_config_gb=max_config_gb)
         del context.user_data["awaiting_service_policy_max_gb"]
         await update.message.reply_text("حداکثر حجم هر کانفیگ با موفقیت به‌روزرسانی شد.")
-        return
-
-    # Admin plan create flow: expecting 'name|gb|price'
-    if user_id in ADMIN_IDS and context.user_data.get('awaiting_plan_create'):
-        text = message_text.strip()
-        parts = [p.strip() for p in text.split('|')]
-        if len(parts) < 3:
-            await update.message.reply_text("فرمت نامعتبر. لطفاً به صورت نام|گیگ|قیمت ارسال کنید.")
-            return
-        name, gb_raw, price_raw = parts[0], parts[1], parts[2]
-        try:
-            gb = float(gb_raw)
-            price = float(price_raw)
-        except ValueError:
-            await update.message.reply_text("مقادیر گیگ و قیمت باید عددی باشند.")
-            return
-
-        plan_key = save_vpn_plan(name, gb, price)
-        del context.user_data['awaiting_plan_create']
-        await update.message.reply_text(f"پلن {plan_key} با موفقیت ایجاد شد.")
-        return
-
-    # Admin plan edit flow: awaiting_plan_edit contains plan_key
-    if user_id in ADMIN_IDS and context.user_data.get('awaiting_plan_edit'):
-        plan_key = context.user_data.get('awaiting_plan_edit')
-        text = message_text.strip()
-        parts = [p.strip() for p in text.split('|')]
-        if len(parts) < 3:
-            await update.message.reply_text("فرمت نامعتبر. لطفاً به صورت نام|گیگ|قیمت ارسال کنید.")
-            return
-        name, gb_raw, price_raw = parts[0], parts[1], parts[2]
-        try:
-            gb = float(gb_raw)
-            price = float(price_raw)
-        except ValueError:
-            await update.message.reply_text("مقادیر گیگ و قیمت باید عددی باشند.")
-            return
-
-        save_vpn_plan(name, gb, price, plan_key=plan_key)
-        del context.user_data['awaiting_plan_edit']
-        await update.message.reply_text(f"پلن {plan_key} با موفقیت به‌روزرسانی شد.")
         return
 
     if user_id in ADMIN_IDS and context.user_data.get("awaiting_service_policy_expiry_date"):
@@ -2616,21 +2739,40 @@ async def approve_payment(query, payment_id, context: ContextTypes.DEFAULT_TYPE)
         )
         return
     srv = get_server(server_id)
+    if not srv:
+        await context.bot.send_message(chat_id=query.message.chat_id, text="سرور این درخواست یافت نشد.")
+        return
     is_manual = srv and srv.get('type') == 'manual'
+    expiry_rule = payment_record['expiry_rule']
 
     if is_manual:
+        current_expiry = 0
+        if payment_type == 'extension':
+            current_expiry = get_manual_config_expiry(payment_record['target_email'], user_id, server_id)
+            if current_expiry is None:
+                await query.edit_message_text("سرویس مربوط به این تمدید یافت نشد.")
+                return
+        try:
+            expiry_time = plan_expiry_ms(expiry_rule, policy, current_expiry_ms=current_expiry)
+        except ValueError as exc:
+            await query.edit_message_text(str(exc))
+            return
         context.user_data['awaiting_manual_config'] = {
             'payment_id': payment_id,
-            'payment_record': dict(payment_record),
-            'srv': srv
+            'server_id': server_id,
+            'expiry_ms': expiry_time,
+            'current_expiry_ms': current_expiry,
         }
+        displayed_expiry = datetime.fromtimestamp(expiry_time / 1000).strftime("%Y-%m-%d %H:%M")
         await query.edit_message_text(
-            f"⚙️ **این پرداخت مربوط به یک سرور دستی (Manual) است.**\n\n"
-            f"لطفاً لینک کانفیگ، سابسکریپشن یا پیام تمدید را برای ارسال به کاربر وارد کنید:\n\n"
-            f"*(پرداخت تا زمان ارسال پیام توسط شما تکمیل نخواهد شد)*",
-            parse_mode="Markdown",
+            f"⚙️ درخواست سرور دستی\nحجم: {plan_gb:g} گیگ | انقضا: {displayed_expiry}\n\n"
+            "سرویس را با این شرایط تنظیم کنید و لینک کانفیگ یا پیام تمدید را بفرستید.",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ لغو ارسال", callback_data="admin_pending")]])
         )
+        return
+
+    if payment_type == 'gift':
+        await query.edit_message_text("این هدیه برای تحویل دستی ثبت شده است.")
         return
 
     is_extension = payment_type == 'extension'
@@ -2649,9 +2791,8 @@ async def approve_payment(query, payment_id, context: ContextTypes.DEFAULT_TYPE)
             if policy['max_config_gb'] > 0 and status['total_gb'] + plan_gb > policy['max_config_gb']:
                 raise Exception(f"تمدید از محدودیت {policy['max_config_gb']} گیگابایت بیشتر می‌شود")
 
-            success, error_msg = extend_client(
-                server_id, extension_email, extension_client_id, plan_gb, policy['global_expiry_time_ms']
-            )
+            expiry_time = plan_expiry_ms(expiry_rule, policy, current_expiry_ms=status.get('expiry_time_ms') or 0)
+            success, error_msg = extend_client(server_id, extension_email, extension_client_id, plan_gb, expiry_time)
             if not success:
                 raise Exception(f"خطا در تمدید سرویس: {error_msg}")
 
@@ -2689,7 +2830,7 @@ async def approve_payment(query, payment_id, context: ContextTypes.DEFAULT_TYPE)
                 email = f"u{user_id}_{suffix}@vpn"
 
             total_bytes = int(round(plan_gb * (1024 ** 3)))
-            expiry_time = policy['global_expiry_time_ms']
+            expiry_time = plan_expiry_ms(expiry_rule, policy)
 
             client_id, error = create_client(server_id, email, total_bytes, expiry_time)
             if error:
@@ -2754,12 +2895,18 @@ async def reject_payment(query, payment_id, context: ContextTypes.DEFAULT_TYPE):
         extension_email = payment_record['target_email']
 
         # Update payment status to rejected
-        update_payment_status(payment_id, 'rejected')
+        if payment_type == 'gift':
+            if not reject_gift_request(payment_id):
+                return
+        else:
+            update_payment_status(payment_id, 'rejected')
 
         # Notify user about the rejection with details
         try:
             # Customize message based on request type
-            if is_wallet_topup:
+            if payment_type == 'gift':
+                message = f"درخواست هدیه شما رد شد. شناسه درخواست: {payment_id}"
+            elif is_wallet_topup:
                 message = (f"❌ فیش پرداخت شما برای شارژ کیف پول رد شد.\n\n"
                          f"مبلغ: {_format_wallet_amount(amount)}\n"
                          f"شناسه پرداخت: {payment_id}\n"
@@ -2898,42 +3045,54 @@ async def show_extend_options(query, context: ContextTypes.DEFAULT_TYPE):
     email_line = email_lines[0]
     email = email_line.split(':')[1]
     email = email.strip()
-    # Store the email in context for the extend handler
-    context.user_data['extending_email'] = email
+    server_id = get_server_for_config(email, query.from_user.id)
+    server = get_server(server_id) if server_id else None
+    if not server or not server['is_active']:
+        await query.edit_message_text("سرور این سرویس در دسترس نیست.", reply_markup=InlineKeyboardMarkup(get_back_to_main_button()))
+        return
 
-    # Create keyboard with extension options
-    keyboard = get_vpn_extend_plans_keyboard(email)
+    context.user_data['extending_email'] = email
+    context.user_data['extending_message_id'] = query.message.message_id
+
+    plans = build_vpn_plans(get_service_policy(), server_id=server_id)
+    keyboard = get_vpn_extend_plans_keyboard(email, plans)
 
     await query.edit_message_text(
         "لطفاً میزان افزایش حجم را انتخاب کنید:\n\n"
-        "بعد از انتخاب، فیش پرداخت خود را ارسال کنید.",
+        "بعد از انتخاب، روش پرداخت را مشخص کنید." if plans else "پلن تمدید فعالی برای این سرور وجود ندارد.",
         reply_markup=InlineKeyboardMarkup(keyboard)
     )
 
 async def handle_extend_selection(query, data, user_id, context: ContextTypes.DEFAULT_TYPE):
     """Handle the selection of an extension amount."""
     policy = get_service_policy()
-    plan_key = data[len("extend_plan_"):]
-    selected_plan = build_vpn_plans(policy).get(plan_key)
-    if not selected_plan:
-        await query.edit_message_text("پلن نامعتبر است.",
-                                      reply_markup=InlineKeyboardMarkup(get_back_to_main_button()))
-        return
-
-    gb_amount = float(selected_plan.get('gb', 0))
-
-    if 'extending_email' not in context.user_data:
+    if (
+        'extending_email' not in context.user_data
+        or context.user_data.get('extending_message_id') != query.message.message_id
+    ):
         await query.edit_message_text("خطا در بازیابی اطلاعات کانفیگ.",
                                       reply_markup=InlineKeyboardMarkup(get_back_to_main_button()))
         return
 
     email = context.user_data['extending_email'].strip()
     server_id = get_server_for_config(email, user_id)
-    if not server_id:
+    server = get_server(server_id) if server_id else None
+    if not server or not server['is_active']:
         await query.edit_message_text("سرور مربوطه یافت نشد.",
                                       reply_markup=InlineKeyboardMarkup(get_back_to_main_button()))
         return
 
+    plans = build_vpn_plans(policy, server_id=server_id)
+    if data.startswith("renew_"):
+        selected_plan = next((p for p in plans.values() if data == f"renew_{p['plan_id']}"), None)
+    else:
+        selected_plan = plans.get(data.removeprefix("extend_plan_"))
+    if not selected_plan:
+        await query.edit_message_text("این پلن برای سرور سرویس شما فعال نیست.",
+                                      reply_markup=InlineKeyboardMarkup(get_back_to_main_button()))
+        return
+
+    gb_amount = float(selected_plan['gb'])
     if policy['max_config_gb'] > 0:
         current_total_gb = None
         for config in get_user_configs(user_id):
@@ -2955,9 +3114,10 @@ async def handle_extend_selection(query, data, user_id, context: ContextTypes.DE
         return
 
     order = _build_order(
-        'extension', f"تمدید {gb_amount:g}GB", gb_amount,
+        'extension', f"تمدید {selected_plan['name']} ({gb_amount:g}GB)", gb_amount,
         selected_plan['price'], f"status_{email}",
-        email=email, client_id=client_id, plan_key=plan_key, server_id=server_id
+        email=email, client_id=client_id, plan_key=selected_plan['plan_key'], server_id=server_id,
+        expiry_rule=selected_plan['expiry_rule'],
     )
     await prompt_payment_method(query, context, order)
     logger.info(f"User {user_id} requested extension for {email} on {server_id} by {gb_amount}GB")
@@ -2980,7 +3140,7 @@ async def handle_server_selection(query, data, user_id, context):
     """Store the user's server choice and proceed to plans or gift."""
     server_id = data.removeprefix("select_server_")
     srv = get_server(server_id)
-    if not srv:
+    if not srv or not srv['is_active']:
         await query.edit_message_text("سرور نامعتبر است.", reply_markup=InlineKeyboardMarkup(get_back_to_main_button()))
         return
 

@@ -31,6 +31,7 @@ from database import (
     get_payment_info,
     get_payment_record,
     get_pending_payments,
+    reject_gift_request,
     get_ticket_conversation,
     get_vpn_plans,
     save_vpn_plan,
@@ -736,6 +737,9 @@ def approve_payment_web(payment_id):
     plan_name = payment_record["plan"]
     username = payment_record["username"]
     payment_type = payment_record["payment_type"] or "service"
+    if payment_type == "gift":
+        flash("Complete manual gifts in the Telegram admin panel.", "error")
+        return redirect(url_for("admin_pending"))
     payment_amount = float(payment_record["amount"] or 0)
     plan_gb = payment_amount if payment_amount > 0 else _parse_plan_gb(plan_name)
     policy = get_service_policy()
@@ -838,7 +842,12 @@ def reject_payment_web(payment_id):
         flash("Payment not found or already processed.", "error")
         return redirect(url_for("admin_pending"))
 
-    update_payment_status(payment_id, "rejected")
+    if payment_record["payment_type"] == "gift":
+        if not reject_gift_request(payment_id):
+            flash("Payment not found or already processed.", "error")
+            return redirect(url_for("admin_pending"))
+    else:
+        update_payment_status(payment_id, "rejected")
     flash(f"Payment #{payment_id} rejected.", "success")
     return redirect(url_for("admin_pending"))
 

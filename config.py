@@ -161,4 +161,3 @@ def get_payment_msg(cards):
     return random.choice(cards)['card_number']
 
 ALLOW_BUY = os.getenv("ALLOW_BUY", "False").lower() in ("1", "true", "yes", "y")
-USE_ONE_MONTH_MODE = os.getenv("USE_ONE_MONTH_MODE", "False").lower() in ("1", "true", "yes", "y")

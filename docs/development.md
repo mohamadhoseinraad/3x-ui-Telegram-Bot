@@ -1,0 +1,91 @@
+# Application development
+
+## Telegram flows
+
+- `bot.main()` registers specific client-assignment callbacks ahead of the generic `callback_handler()`. In that dispatcher, the `admin_server_` cases precede the broader `admin_` branch. Change keyboard payloads and their matching branches together. Keep callback data within Telegram's 64-byte limit and account for buttons already sent to users.
+- Prompts use `context.user_data`. The text router gives active client assignments priority, then calls `handle_support_message()`, which also handles text receipts, wallet prompts, broadcasts, and admin input. Photo receipts enter through `handle_receipt()`. When adding a prompt, trace its success, retry, and cancel paths and clear the relevant state.
+- `refresh_config_status()` and `show_extend_options()` currently extract the service email from the displayed Persian status line containing `📧 نام:`. Check these actions when editing status copy or formatting. For HTML and Markdown replies, escape user-provided text for the selected parse mode.
+- Client assignment in `client_management.py` links an existing panel client to a local user. It stores the source `server_id` and sends the service links after the assignment succeeds. Keep the admin check on the handler and the local ownership check in `assign_config_to_user()`.
+
+## Managing Telegram plans
+
+1. Open `/admin` → **مدیریت پلن‌ها** and choose a paid plan (**پلن خرید**) or a gift (**پلن هدیه**).
+2. Enter `name|GB|price|expiry` for a paid plan or `name|GB|expiry` for a gift. Price is in toman. Use `10d` for ten days, `30d` for thirty days, or a future Gregorian date in `YYYY-MM-DD` format for expiry at the end of that day in the bot process's local timezone.
+3. Go to **مدیریت سرورها** → select a server → **پلن‌های این سرور**. Tap the plan to enable it on that server. Repeat for any other server where it should be available. Each new plan starts disabled on all servers, so a separate plan can be created for each server if the terms differ.
+
+- A duration-based renewal adds days to the later of current expiry or the time of fulfillment. A fixed date sets the exact expiry for both a purchase and a renewal. Pending payments store the plan's expiration rule alongside quota, price, and server.
+- Existing paid plans keep their previous server availability and use the database's global expiry date until edited. The two existing gift options start as one-day and seven-day plans, with per-server controls. A user can claim each gift once per server.
+- On a manual server, gift claims go to the Telegram admin queue. The bot shows the admin the quota and target expiry to apply on that server. Rejection releases the gift reservation. A confirmed XUI rejection also allows an automatic gift retry. If XUI may have accepted the request without confirming it, the reservation is kept for reconciliation to avoid provisioning a second gift.
+
+## Flask flows
+
+- `app.py` uses `session["user_id"]` for ownership and `ADMIN_IDS` for admin access. Web accounts store password hashes in `web_accounts` and may have negative placeholder user IDs until linked. For identity changes, inspect bootstrap login, invite-code registration, and `link_web_account_to_telegram_id()`, which migrates associated records and can merge wallet balances.
+- Use the existing login and admin decorators on protected routes. Ticket detail, reply, and close flows share the owner/admin checks in `database.py`. Validate ownership on the server when processing IDs or emails submitted by a form or callback.
+- Existing Flask panel routes still call several `xui_api.py` functions with single-server arguments. The public functions now require `server_id`. The Flask GET purchase route also calls `get_payment_msg()` without the card list required by `config.py`. For changes involving these routes, verify the specific route with a test client and mocks.
+- Flask records purchases with payment type `web` and text receipts. Its extension submission also writes `EXT::<email>::<client_id>::<receipt>` into the receipt field. Current approval logic checks for type `extension` and structured target fields. Check both submission and approval when changing web payment handling.
+
+## SQLite and payments
+
+- `database.init_db()` creates tables and upgrades old files with `PRAGMA table_info` and conditional migrations. Verify schema changes with a fresh file, a representative legacy schema, and a second initialization. `db_utils.py` and `database.py` both expose a config deletion helper that removes related status logs. Check which helper the caller imports.
+- `get_user_configs()` returns five-column tuples. `get_user_configs_with_server()` returns dictionaries with server metadata. `get_pending_payments()` returns positional tuples used by the bot and `templates/admin_pending.html`. Use `get_payment_record()` for a named row in approval logic.
+- The Telegram catalog comes from `menus.build_vpn_plans()` with an explicit server ID and plan kind. It filters global status, per-server availability, and expired rules. Use the stable plan ID for Telegram buttons and retain `plan_key` in persisted payment records. The Flask catalog still uses the shared paid plan list.
+- Keep price (`amount`, displayed in toman), quota (`plan_gb`), target email/client ID, and `server_id` distinct. Telegram queues direct receipts as `service`, `extension`, or `wallet_topup`. Text receipts use a `text:` prefix and photo receipts store a Telegram file ID. Older payment rows can lack quota, target, or server metadata. Compare the Telegram and Flask approval paths when changing the shared record.
+- Automated wallet purchases and renewals call the panel during checkout. Manual-server wallet payments debit the wallet and queue an admin fulfillment step. Wallet top-ups require approval. Referral credit is guarded by `referral_bonus_paid` and tied to the first qualifying service purchase. For payment changes, exercise repeat actions and failures between panel calls, database updates, and notifications. The pending-status check and subsequent writes are separate operations in the current approval flows.
+
+## Servers, quota, and expiry
+
+- The `servers` table is the runtime source of server settings. `init_db()` seeds an empty table from `SERVERS_JSON` or the legacy single-server environment variables. Admin edits go to SQLite. `ALLOW_BUY` is a process-local setting, so a change made through one entry point does not propagate to the other.
+- Carry the chosen `server_id` through new orders and saved configs. For an existing config, resolve its server from the stored owner/config relationship. Older rows may have a null `server_id`. Treat any default-server fallback as explicit compatibility behavior.
+- `xui_api.py` caches a `requests.Session` per server and several calls retry after HTTP 401. Use the existing server-scoped API and preserve its return shapes. Mock the panel session or the helper at the calling module for local checks.
+- Panel payloads store quotas in bytes and expiry as Unix milliseconds. Despite its parameter name, `create_client(..., total_gb, ...)` receives bytes. `extend_client(..., additional_gb, ...)` receives additional GB and converts the new total with `1024 ** 3`. SQLite stores config quotas in GB.
+- `get_service_policy()` provides the quota cap and the fallback global expiry for legacy plans and payments. Cap values at or below zero permit any quota. `plan_expiry.py` resolves Telegram plan rules at fulfillment time. The XUI adapter uses the explicit expiry supplied by the caller.
+- Manual servers are fulfilled by a Telegram admin message. The bot skips panel status requests for them. The notification service also skips manual servers and configs without server IDs. It runs once at bot startup, then hourly, and uses `last_notified` for a 24-hour cooldown. Successful local quota extensions clear that timestamp.
+
+## Local verification
+
+From the repository root with the Python environment activated, use a temporary working directory so the check starts without the project's local `.env`. This compiles Python and Jinja, runs initialization twice, and exercises basic Flask routes without starting a server or contacting Telegram or 3x-ui.
+
+```sh
+(
+  repo_dir="$PWD"
+  smoke_dir="$(mktemp -d)" || exit 1
+  trap 'rm -rf "$smoke_dir"' EXIT
+  cd "$smoke_dir" || exit 1
+  PYTHONPATH="$repo_dir" PYTHONDONTWRITEBYTECODE=1 DB_FILE="$smoke_dir/smoke.db" \
+    ADMIN_IDS=1001 BOT_TOKEN='' BOT_ID=test_bot SERVERS_JSON='' XUI_URL='' \
+    python - <<'PY'
+import os
+from pathlib import Path
+
+import app
+import bot
+from database import get_or_create_user, init_db
+
+root = Path(os.environ["PYTHONPATH"])
+for source in root.glob("*.py"):
+    compile(source.read_bytes(), str(source), "exec")
+for template in app.app.jinja_env.list_templates(extensions=("html",)):
+    app.app.jinja_env.get_template(template)
+
+init_db()
+init_db()
+assert callable(bot.main)
+app.app.testing = True
+client = app.app.test_client()
+assert client.get("/login").status_code == 200
+assert client.get("/dashboard").status_code == 302
+get_or_create_user(1002, "test_user", "Test", None)
+with client.session_transaction() as session:
+    session["user_id"] = 1002
+assert client.get("/dashboard").status_code == 200
+assert client.get("/admin").status_code == 302
+with client.session_transaction() as session:
+    session["user_id"] = 1001
+assert client.get("/admin").status_code == 200
+PY
+)
+```
+
+Add targeted checks for the flow being changed. For Telegram handlers, use synthetic updates and mock outbound methods on the context bot. For Flask forms, use `app.test_client()` and a temporary database. For multi-server changes, include two server IDs and an existing config on the second server so a mistaken default can be detected.
+
+Run the Telegram plan regression tests from the project root with `BOT_TOKEN='' SERVERS_JSON='' XUI_URL='' ADMIN_IDS=1 python -m unittest discover -s tests`.

@@ -6,7 +6,7 @@ import time
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from database import DEFAULT_VPN_PLANS, get_vpn_plans
-from config import USE_ONE_MONTH_MODE 
+from plan_expiry import plan_expiry_label, plan_expiry_ms
 
 VPN_PLANS = {plan['plan_key']: plan for plan in DEFAULT_VPN_PLANS}
 
@@ -22,7 +22,18 @@ def get_days_until_expiry(expiry_time_ms):
     return max(1, math.ceil(remaining_ms / 86400000))
 
 
-def build_vpn_plans(policy=None):
+def build_vpn_plans(policy=None, *, server_id=None, kind='paid'):
+    if server_id is not None:
+        plans = {}
+        for plan in get_vpn_plans(kind=kind, server_id=server_id):
+            expiry_rule = plan['expiry_rule'] or policy['global_expiry_date']
+            try:
+                plan_expiry_ms(expiry_rule, policy)
+            except ValueError:
+                continue
+            plans[plan['plan_key']] = {**plan, 'expiry_rule': expiry_rule}
+        return plans
+
     plans = {}
     days_until_expiry = get_days_until_expiry((policy or {}).get("global_expiry_time_ms"))
 
@@ -35,8 +46,6 @@ def build_vpn_plans(policy=None):
         plan_name = plan["name"]
         if days_until_expiry is not None:
             plan_name = f"{int(days_until_expiry)} روزه"
-        if USE_ONE_MONTH_MODE:
-            plan_name = "یک ماهه"
 
         plans[plan_key] = {**plan, "name": plan_name}
 
@@ -56,35 +65,30 @@ def _format_price_toman(amount):
     return f"{s} تومن"
 
 # Free trial plans
-def get_free_trial_keyboard():
-    # return [
-    #     [InlineKeyboardButton("درحال حاضر فعال نمیباشد", callback_data="back_to_main")],
-    # ]
+def get_free_trial_keyboard(plans, server_ref):
     return [
-        [InlineKeyboardButton("🎁 دریافت 1GB رایگان تست یک روزه(تنها یکبار)", callback_data="free_1gb")],
-        [InlineKeyboardButton("🎁 دریافت 5GB رایگان تست یک هفته ای (تنها یکبار)", callback_data="free_5gb")]
+        [InlineKeyboardButton(
+            f"🎁 {plan['name']} | {plan['gb']:g} گیگ | {plan_expiry_label(plan['expiry_rule'])}",
+            callback_data=f"gift_{server_ref}_{plan['plan_id']}",
+        )]
+        for plan in plans.values()
     ]
 
 # Regular VPN plans keyboard
-def get_vpn_plans_keyboard(policy=None):
-    plans = build_vpn_plans(policy)
+def get_vpn_plans_keyboard(plans, server_ref):
     keyboard = []
-    for plan_key, plan in plans.items():
-        label = f"{plan['name']} | {plan['gb']:g} گیگ | {_format_price_toman(plan['price'])}"
-        keyboard.append([InlineKeyboardButton(label, callback_data=f"plan_{plan_key}")])
-
-    if not keyboard:
-        keyboard.append([InlineKeyboardButton("پلنی ثبت نشده است", callback_data="back_to_main")])
+    for plan in plans.values():
+        label = f"{plan['name']} | {plan['gb']:g} گیگ | {plan_expiry_label(plan['expiry_rule'])} | {_format_price_toman(plan['price'])}"
+        keyboard.append([InlineKeyboardButton(label, callback_data=f"offer_{server_ref}_{plan['plan_id']}")])
 
     return keyboard
 
 
-def get_vpn_extend_plans_keyboard(email, policy=None):
-    plans = build_vpn_plans(policy)
+def get_vpn_extend_plans_keyboard(email, plans):
     keyboard = []
-    for plan_key, plan in plans.items():
-        label = f"➕ {plan['gb']:g} گیگ | {_format_price_toman(plan['price'])}"
-        keyboard.append([InlineKeyboardButton(label, callback_data=f"extend_plan_{plan_key}")])
+    for plan in plans.values():
+        label = f"➕ {plan['name']} | {plan['gb']:g} گیگ | {plan_expiry_label(plan['expiry_rule'])} | {_format_price_toman(plan['price'])}"
+        keyboard.append([InlineKeyboardButton(label, callback_data=f"renew_{plan['plan_id']}")])
     keyboard.append([InlineKeyboardButton("🔙 بازگشت", callback_data=f"status_{email}")])
     return keyboard
 
@@ -266,6 +270,7 @@ def get_admin_server_actions_keyboard(server_id):
     """Actions for a single server in admin view."""
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("✏️ ویرایش", callback_data=f"admin_server_edit_fields_{server_id}")],
+        [InlineKeyboardButton("🛠️ پلن‌های این سرور", callback_data=f"admin_server_plans_{server_id}")],
         [InlineKeyboardButton("🔄 فعال/غیرفعال", callback_data=f"admin_server_toggle_{server_id}")],
         [InlineKeyboardButton("🗑️ حذف", callback_data=f"admin_server_delete_{server_id}")],
         [InlineKeyboardButton("🔙 بازگشت به لیست", callback_data="admin_servers")],

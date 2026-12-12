@@ -5,9 +5,8 @@ import requests
 import json
 import logging
 import time
-from datetime import datetime, timedelta
+from datetime import datetime
 import uuid
-from config import USE_ONE_MONTH_MODE
 from database import get_server, get_active_servers
 
 logger = logging.getLogger(__name__)
@@ -18,6 +17,10 @@ SESSION_TIMEOUT = 1800
 # Per-server session state
 # Structure: { server_id: { 'session': requests.Session, 'authenticated': bool, 'last_login': float, 'config': dict } }
 _server_sessions = {}
+
+
+class ClientCreationUncertain(RuntimeError):
+    """The panel may have applied a create request without confirming it."""
 
 
 def _get_server_config(server_id):
@@ -158,7 +161,7 @@ def get_client_status(server_id, email):
         return None
 
 
-def create_client(server_id, email, total_gb, expiry_time_ms):
+def create_client(server_id, email, total_gb, expiry_time_ms, *, require_confirmed_result=False):
     """Create a new client on a specific server."""
     if not ensure_authenticated(server_id):
         return None, f"Failed to login to server '{server_id}'"
@@ -169,8 +172,6 @@ def create_client(server_id, email, total_gb, expiry_time_ms):
 
     client_id = str(uuid.uuid4())
     total_gb = int(total_gb)
-    if USE_ONE_MONTH_MODE:
-        expiry_time_ms = int((datetime.now() + timedelta(days=30)).timestamp() * 1000)
 
     settings = {
         "clients": [{
@@ -214,6 +215,10 @@ def create_client(server_id, email, total_gb, expiry_time_ms):
         return client_id, None
     except Exception as e:
         logger.error(f"Error creating client on '{server_id}': {e}")
+        if require_confirmed_result and (
+            not isinstance(e, requests.HTTPError) or e.response is None or e.response.status_code >= 500
+        ):
+            raise ClientCreationUncertain("The panel did not confirm client creation") from e
         return None, str(e)
 
 
@@ -234,11 +239,7 @@ def extend_client(server_id, email, client_id, additional_gb, new_expiry_time_ms
     new_total_gb = current_total_gb + additional_gb
     total_bytes = int(new_total_gb * (1024 ** 3))
 
-    if USE_ONE_MONTH_MODE:
-        current_expiry = datetime.fromtimestamp((client_status.get('expiry_time_ms')) / 1000)
-        expiry_time_ms = int((current_expiry + timedelta(days=30)).timestamp() * 1000)
-    else:
-        expiry_time_ms = int(new_expiry_time_ms)
+    expiry_time_ms = int(new_expiry_time_ms)
 
     settings = {
         "clients": [{

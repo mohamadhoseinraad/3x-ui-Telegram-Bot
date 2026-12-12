@@ -15,6 +15,11 @@ DEFAULT_VPN_PLANS = [
     {'plan_key': 'gb_10', 'name': '10 GB', 'gb': 10, 'price': 10, 'sort_order': 4},
 ]
 
+DEFAULT_GIFT_PLANS = (
+    ('gift_legacy_1gb', 'هدیه ۱ گیگابایت', 1, '1d'),
+    ('gift_legacy_5gb', 'هدیه ۵ گیگابایت', 5, '7d'),
+)
+
 
 def _generate_plan_key(name):
     import re
@@ -24,7 +29,7 @@ def _generate_plan_key(name):
 
 
 def _seed_default_plans(cursor):
-    cursor.execute('SELECT COUNT(*) FROM vpn_plans')
+    cursor.execute("SELECT COUNT(*) FROM vpn_plans WHERE kind = 'paid'")
     if cursor.fetchone()[0]:
         return
 
@@ -40,6 +45,7 @@ def _seed_default_plans(cursor):
 def init_db():
     """Initialize database tables if they don't exist"""
     conn = sqlite3.connect(DB_FILE)
+    conn.execute('BEGIN IMMEDIATE')
     cursor = conn.cursor()
 
     cursor.execute('''
@@ -155,6 +161,8 @@ def init_db():
     if 'server_id' not in config_columns:
         logger.info("Adding server_id column to configs table")
         cursor.execute('ALTER TABLE configs ADD COLUMN server_id TEXT')
+    if 'manual_expiry_ms' not in config_columns:
+        cursor.execute('ALTER TABLE configs ADD COLUMN manual_expiry_ms INTEGER')
 
     cursor.execute('''
     CREATE TABLE IF NOT EXISTS app_settings (
@@ -183,7 +191,10 @@ def init_db():
         ('price', 'REAL DEFAULT 0'),
         ('sort_order', 'INTEGER DEFAULT 0'),
         ('is_active', 'BOOLEAN DEFAULT TRUE'),
-        ('updated_at', 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP'),
+        ('updated_at', 'TIMESTAMP'),
+        ('kind', "TEXT NOT NULL DEFAULT 'paid'"),
+        ('expiry_rule', 'TEXT'),
+        ('available_by_default', 'INTEGER NOT NULL DEFAULT 1'),
     ):
         if column_name not in plan_columns:
             logger.info("Adding %s column to vpn_plans table", column_name)
@@ -199,7 +210,38 @@ def init_db():
         ('global_expiry_date', default_expiry_date)
     )
 
-    _seed_default_plans(cursor)
+    if cursor.execute(
+        "INSERT OR IGNORE INTO app_settings VALUES ('paid_catalog_initialized', '1')"
+    ).rowcount:
+        _seed_default_plans(cursor)
+
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS server_plan_availability (
+        server_id TEXT NOT NULL,
+        plan_id INTEGER NOT NULL,
+        is_active INTEGER NOT NULL,
+        PRIMARY KEY (server_id, plan_id)
+    )
+    ''')
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS gift_claims (
+        user_id INTEGER NOT NULL,
+        plan_id INTEGER NOT NULL,
+        server_scope TEXT NOT NULL,
+        PRIMARY KEY (user_id, plan_id, server_scope)
+    )
+    ''')
+    if cursor.execute(
+        "INSERT OR IGNORE INTO app_settings VALUES ('gift_catalog_initialized', '1')"
+    ).rowcount:
+        for key, name, gb, expiry_rule in DEFAULT_GIFT_PLANS:
+            cursor.execute(
+                '''
+                INSERT OR IGNORE INTO vpn_plans (plan_key, name, gb, price, kind, expiry_rule)
+                VALUES (?, ?, ?, 0, 'gift', ?)
+                ''',
+                (key, name, gb, expiry_rule),
+            )
 
     # Check if last_notified column exists in configs table
     cursor.execute("PRAGMA table_info(configs)")
@@ -253,6 +295,7 @@ def init_db():
             ('plan_key', 'TEXT'),
             ('plan_gb', 'REAL DEFAULT 0'),
             ('server_id', 'TEXT'),  # <-- ADD THIS
+            ('expiry_rule', 'TEXT'),
     ):
         if column_name not in payment_columns:
             logger.info("Adding %s column to payments table", column_name)
@@ -605,6 +648,14 @@ def link_web_account_to_telegram_id(username, telegram_user_id, first_name=None,
         cursor.execute('UPDATE tickets SET user_id = ? WHERE user_id = ?', (target_user_id, source_user_id))
         cursor.execute('UPDATE ticket_messages SET sender_id = ? WHERE sender_id = ?', (target_user_id, source_user_id))
         cursor.execute('UPDATE invite_codes SET used_by_user_id = ? WHERE used_by_user_id = ?', (target_user_id, source_user_id))
+        cursor.execute(
+            '''
+            INSERT OR IGNORE INTO gift_claims (user_id, plan_id, server_scope)
+            SELECT ?, plan_id, server_scope FROM gift_claims WHERE user_id = ?
+            ''',
+            (target_user_id, source_user_id),
+        )
+        cursor.execute('DELETE FROM gift_claims WHERE user_id = ?', (source_user_id,))
 
     try:
         conn.execute('BEGIN')
@@ -809,24 +860,29 @@ def log_status_check(config_id, remaining_gb, remaining_days):
     conn.commit()
     conn.close()
 
+def _insert_payment_request(conn, user_id, plan_name, file_id, payment_type, amount,
+                            target_email, target_client_id, plan_key, plan_gb, server_id, expiry_rule):
+    return conn.execute('''
+    INSERT INTO payments 
+    (user_id, plan, receipt_file_id, payment_type, amount, target_email, target_client_id, plan_key, plan_gb, server_id, expiry_rule)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ''', (user_id, plan_name, file_id, payment_type, amount,
+          target_email, target_client_id, plan_key, plan_gb, server_id, expiry_rule)).lastrowid
+
+
 def save_payment_request(user_id, plan_name, file_id, payment_type='service',
                          amount=0, target_email=None, target_client_id=None,
-                         plan_key=None, plan_gb=None, server_id=None):
-    """Save a payment request with optional server_id."""
+                         plan_key=None, plan_gb=None, server_id=None, expiry_rule=None):
+    """Save a payment request with optional server and expiration metadata."""
     conn = sqlite3.connect(DB_FILE)
-    cursor = conn.cursor()
-
-    cursor.execute('''
-    INSERT INTO payments 
-    (user_id, plan, receipt_file_id, payment_type, amount, target_email, target_client_id, plan_key, plan_gb, server_id)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ''', (user_id, plan_name, file_id, payment_type, amount,
-          target_email, target_client_id, plan_key, plan_gb, server_id))
-
-    payment_id = cursor.lastrowid
-    conn.commit()
-    conn.close()
-    return payment_id
+    try:
+        with conn:
+            return _insert_payment_request(
+                conn, user_id, plan_name, file_id, payment_type, amount,
+                target_email, target_client_id, plan_key, plan_gb, server_id, expiry_rule,
+            )
+    finally:
+        conn.close()
 
 
 def get_payment_record(payment_id):
@@ -840,7 +896,7 @@ def get_payment_record(payment_id):
         SELECT p.payment_id, p.user_id, p.plan, p.receipt_file_id, p.payment_type,
                COALESCE(p.amount, 0) AS amount, p.target_email, p.target_client_id,
                p.plan_key, COALESCE(p.plan_gb, 0) AS plan_gb, p.server_id,
-               p.status, p.submitted_at, p.approved_at,
+               p.status, p.submitted_at, p.approved_at, p.expiry_rule,
                u.username, u.first_name
         FROM payments p
         JOIN users u ON p.user_id = u.user_id
@@ -867,6 +923,90 @@ def update_payment_status(payment_id, status, approved_at=None):
 
     conn.commit()
     conn.close()
+
+def reject_gift_request(payment_id):
+    """Reject a queued gift and release its reservation in one transaction."""
+    conn = sqlite3.connect(DB_FILE)
+    try:
+        with conn:
+            conn.execute('BEGIN IMMEDIATE')
+            updated = conn.execute(
+                "UPDATE payments SET status = 'rejected' WHERE payment_id = ? AND payment_type = 'gift' AND status = 'pending'",
+                (payment_id,),
+            )
+            if not updated.rowcount:
+                return False
+            conn.execute(
+                '''
+                DELETE FROM gift_claims
+                WHERE (user_id, plan_id, server_scope) IN (
+                    SELECT p.user_id, v.plan_id, p.server_id
+                    FROM payments p JOIN vpn_plans v ON v.plan_key = p.plan_key
+                    WHERE p.payment_id = ?
+                )
+                ''',
+                (payment_id,),
+            )
+            return True
+    finally:
+        conn.close()
+
+
+def get_manual_config_expiry(email, user_id, server_id):
+    conn = sqlite3.connect(DB_FILE)
+    try:
+        row = conn.execute(
+            'SELECT manual_expiry_ms FROM configs WHERE email = ? AND user_id = ? AND server_id = ?',
+            (email, user_id, server_id),
+        ).fetchone()
+        return (row[0] or 0) if row else None
+    finally:
+        conn.close()
+
+
+def fulfill_manual_payment(payment_id, server_id, email, client_id, expiry_ms, gb, current_expiry_ms):
+    """Apply a manual order and mark it approved atomically."""
+    conn = sqlite3.connect(DB_FILE)
+    try:
+        with conn:
+            conn.execute('BEGIN IMMEDIATE')
+            payment = conn.execute(
+                '''
+                SELECT user_id, payment_type, target_email, target_client_id
+                FROM payments WHERE payment_id = ? AND status = 'pending'
+                ''',
+                (payment_id,),
+            ).fetchone()
+            if not payment:
+                return False
+            user_id, payment_type, target_email, target_client_id = payment
+            if payment_type == 'extension':
+                updated = conn.execute(
+                    '''
+                    UPDATE configs SET total_gb = total_gb + ?, manual_expiry_ms = ?, last_notified = NULL
+                    WHERE user_id = ? AND email = ? AND client_id = ? AND server_id = ?
+                        AND COALESCE(manual_expiry_ms, 0) = ?
+                    ''',
+                    (gb, expiry_ms, user_id, target_email, target_client_id, server_id, current_expiry_ms),
+                )
+                if not updated.rowcount:
+                    return False
+            else:
+                conn.execute(
+                    '''
+                    INSERT INTO configs (user_id, email, client_id, total_gb, server_id, manual_expiry_ms)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ''',
+                    (user_id, email, client_id, gb, server_id, expiry_ms),
+                )
+            conn.execute(
+                "UPDATE payments SET status = 'approved', approved_at = CURRENT_TIMESTAMP WHERE payment_id = ?",
+                (payment_id,),
+            )
+            return True
+    finally:
+        conn.close()
+
 
 def get_payment_info(payment_id):
     """Get payment information"""
@@ -1408,18 +1548,25 @@ def update_config_total_gb(email, user_id, additional_gb, extend_days=30):
     return True
 
 
-def get_vpn_plans(include_inactive=False):
+def get_vpn_plans(include_inactive=False, *, kind='paid', server_id=None):
     """Return configured VPN plans ordered for display."""
     conn = sqlite3.connect(DB_FILE)
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
 
-    query = 'SELECT plan_id, plan_key, name, gb, price, sort_order, is_active FROM vpn_plans'
+    query = '''
+        SELECT p.*, COALESCE(a.is_active, p.available_by_default) AS server_active
+        FROM vpn_plans p
+        LEFT JOIN server_plan_availability a ON a.plan_id = p.plan_id AND a.server_id = ?
+        WHERE (? IS NULL OR p.kind = ?)
+    '''
     if not include_inactive:
-        query += ' WHERE is_active = 1'
-    query += ' ORDER BY sort_order ASC, plan_id ASC'
+        query += ' AND p.is_active = 1'
+        if server_id is not None:
+            query += ' AND COALESCE(a.is_active, p.available_by_default) = 1'
+    query += ' ORDER BY p.sort_order ASC, p.plan_id ASC'
 
-    cursor.execute(query)
+    cursor.execute(query, (server_id, kind, kind))
     plans = [dict(row) for row in cursor.fetchall()]
     conn.close()
     return plans
@@ -1433,7 +1580,7 @@ def get_vpn_plan(plan_key):
 
     cursor.execute(
         '''
-        SELECT plan_id, plan_key, name, gb, price, sort_order, is_active
+        SELECT plan_id, plan_key, name, gb, price, sort_order, is_active, kind, expiry_rule
         FROM vpn_plans
         WHERE plan_key = ?
         ''',
@@ -1444,36 +1591,147 @@ def get_vpn_plan(plan_key):
     return dict(plan) if plan else None
 
 
-def save_vpn_plan(name, gb, price, plan_key=None, is_active=True, sort_order=None):
+def save_vpn_plan(name, gb, price, plan_key=None, is_active=True, sort_order=None, *,
+                  kind='paid', expiry_rule=None):
     """Insert or update a VPN plan."""
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
 
-    if plan_key is None:
-        plan_key = _generate_plan_key(name)
+    try:
+        with conn:
+            conn.execute('BEGIN IMMEDIATE')
+            if plan_key is None:
+                # Names are editable and need not be unique.
+                base_key = _generate_plan_key(name)[:24]
+                plan_key = base_key
+                suffix = 2
+                while cursor.execute('SELECT 1 FROM vpn_plans WHERE plan_key = ?', (plan_key,)).fetchone():
+                    plan_key = f'{base_key}_{suffix}'
+                    suffix += 1
 
-    if sort_order is None:
-        cursor.execute('SELECT COALESCE(MAX(sort_order), 0) + 1 FROM vpn_plans')
-        sort_order = cursor.fetchone()[0]
+            if sort_order is None:
+                cursor.execute('SELECT COALESCE(MAX(sort_order), 0) + 1 FROM vpn_plans')
+                sort_order = cursor.fetchone()[0]
 
-    cursor.execute(
-        '''
-        INSERT INTO vpn_plans (plan_key, name, gb, price, sort_order, is_active, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-        ON CONFLICT(plan_key) DO UPDATE SET
-            name = excluded.name,
-            gb = excluded.gb,
-            price = excluded.price,
-            sort_order = excluded.sort_order,
-            is_active = excluded.is_active,
-            updated_at = CURRENT_TIMESTAMP
-        ''',
-        (plan_key, name, float(gb), float(price), int(sort_order), 1 if is_active else 0)
-    )
-
-    conn.commit()
-    conn.close()
+            cursor.execute(
+                '''
+                INSERT INTO vpn_plans
+                    (plan_key, name, gb, price, sort_order, is_active, kind, expiry_rule, available_by_default, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, CURRENT_TIMESTAMP)
+                ON CONFLICT(plan_key) DO UPDATE SET
+                    name = excluded.name,
+                    gb = excluded.gb,
+                    price = excluded.price,
+                    sort_order = excluded.sort_order,
+                    is_active = excluded.is_active,
+                    expiry_rule = COALESCE(excluded.expiry_rule, vpn_plans.expiry_rule),
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE vpn_plans.kind = excluded.kind
+                ''',
+                (plan_key, name, float(gb), float(price), int(sort_order), int(is_active), kind, expiry_rule),
+            )
+    finally:
+        conn.close()
     return plan_key
+
+
+def set_server_plan_active(server_id, plan_id, is_active):
+    conn = sqlite3.connect(DB_FILE)
+    try:
+        with conn:
+            changed = conn.execute(
+                '''
+                INSERT INTO server_plan_availability (server_id, plan_id, is_active)
+                SELECT s.server_id, p.plan_id, ?
+                FROM servers s CROSS JOIN vpn_plans p
+                WHERE s.server_id = ? AND p.plan_id = ?
+                ON CONFLICT(server_id, plan_id) DO UPDATE SET is_active = excluded.is_active
+                ''',
+                (int(is_active), server_id, plan_id),
+            )
+        return changed.rowcount == 1
+    finally:
+        conn.close()
+
+
+def update_vpn_plan(plan_id, name, gb, price, expiry_rule):
+    conn = sqlite3.connect(DB_FILE)
+    try:
+        with conn:
+            updated = conn.execute(
+                '''
+                UPDATE vpn_plans
+                SET name = ?, gb = ?, price = ?, expiry_rule = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE plan_id = ?
+                ''',
+                (name, gb, price, expiry_rule, plan_id),
+            )
+        return updated.rowcount == 1
+    finally:
+        conn.close()
+
+
+def update_plan_active(plan_id, is_active):
+    conn = sqlite3.connect(DB_FILE)
+    try:
+        with conn:
+            conn.execute('UPDATE vpn_plans SET is_active = ? WHERE plan_id = ?', (int(is_active), plan_id))
+    finally:
+        conn.close()
+
+
+def reserve_gift_claim(user_id, plan, server_id, *, manual_receipt=None):
+    """Return whether the gift was reserved and the optional manual request ID."""
+    conn = sqlite3.connect(DB_FILE)
+    try:
+        with conn:
+            conn.execute('BEGIN IMMEDIATE')
+            legacy_gb = {key: gb for key, _, gb, _ in DEFAULT_GIFT_PLANS}.get(plan['plan_key'])
+            if legacy_gb and conn.execute(
+                '''
+                SELECT 1 FROM configs
+                WHERE user_id = ? AND total_gb = ?
+                    AND (server_id = ? OR (server_id IS NULL AND ? = (
+                        SELECT server_id FROM servers ORDER BY sort_order, server_id LIMIT 1
+                    )))
+                    AND (email LIKE '%@free' OR email GLOB '*@free_[15]_gb')
+                ''',
+                (user_id, legacy_gb, server_id, server_id),
+            ).fetchone():
+                return False, None
+            reserved = conn.execute(
+                '''
+                INSERT OR IGNORE INTO gift_claims (user_id, plan_id, server_scope)
+                SELECT ?, p.plan_id, s.server_id
+                FROM servers s CROSS JOIN vpn_plans p
+                LEFT JOIN server_plan_availability a ON a.server_id = s.server_id AND a.plan_id = p.plan_id
+                WHERE s.server_id = ? AND s.is_active = 1 AND p.plan_id = ?
+                    AND p.kind = 'gift' AND p.is_active = 1
+                    AND COALESCE(a.is_active, p.available_by_default) = 1
+                ''',
+                (user_id, server_id, plan['plan_id']),
+            ).rowcount == 1
+            if not reserved or manual_receipt is None:
+                return reserved, None
+            payment_id = _insert_payment_request(
+                conn, user_id, plan['name'], manual_receipt, 'gift', 0,
+                None, None, plan['plan_key'], plan['gb'], server_id, plan['expiry_rule'],
+            )
+            return True, payment_id
+    finally:
+        conn.close()
+
+
+def release_gift_claim(user_id, plan_id, server_id):
+    conn = sqlite3.connect(DB_FILE)
+    try:
+        with conn:
+            conn.execute(
+                'DELETE FROM gift_claims WHERE user_id = ? AND plan_id = ? AND server_scope = ?',
+                (user_id, plan_id, server_id),
+            )
+    finally:
+        conn.close()
 
 
 def delete_vpn_plan(plan_key):
@@ -1481,7 +1739,11 @@ def delete_vpn_plan(plan_key):
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
 
-    cursor.execute('DELETE FROM vpn_plans WHERE plan_key = ?', (plan_key,))
+    cursor.execute('''
+        DELETE FROM server_plan_availability
+        WHERE plan_id IN (SELECT plan_id FROM vpn_plans WHERE plan_key = ? AND kind = 'paid')
+    ''', (plan_key,))
+    cursor.execute("DELETE FROM vpn_plans WHERE plan_key = ? AND kind = 'paid'", (plan_key,))
     deleted = cursor.rowcount > 0
     conn.commit()
     conn.close()
@@ -1540,7 +1802,7 @@ def get_all_servers(include_inactive=False):
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
 
-    query = 'SELECT * FROM servers'
+    query = 'SELECT rowid AS server_ref, servers.* FROM servers'
     if not include_inactive:
         query += ' WHERE is_active = 1'
     query += ' ORDER BY sort_order ASC, name ASC'
@@ -1557,7 +1819,7 @@ def get_server(server_id):
     conn.row_factory = sqlite3.Row
     cursor = conn.cursor()
 
-    cursor.execute('SELECT * FROM servers WHERE server_id = ?', (server_id,))
+    cursor.execute('SELECT rowid AS server_ref, servers.* FROM servers WHERE server_id = ?', (server_id,))
     row = cursor.fetchone()
     conn.close()
     return dict(row) if row else None
@@ -1626,8 +1888,16 @@ def delete_server(server_id):
         conn.close()
         return False, f"{count} config(s) still reference this server"
 
+    cursor.execute("SELECT COUNT(*) FROM payments WHERE server_id = ? AND status = 'pending'", (server_id,))
+    pending_count = cursor.fetchone()[0]
+    if pending_count:
+        conn.close()
+        return False, f"{pending_count} pending request(s) still reference this server"
+
     cursor.execute('DELETE FROM servers WHERE server_id = ?', (server_id,))
     deleted = cursor.rowcount > 0
+    if deleted:
+        cursor.execute('DELETE FROM server_plan_availability WHERE server_id = ?', (server_id,))
     conn.commit()
     conn.close()
     return deleted, None if deleted else "Server not found"
