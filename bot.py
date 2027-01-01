@@ -3,6 +3,10 @@ VPN Telegram Bot
 A bot for managing VPN services through Telegram
 """
 import logging
+import asyncio
+import atlaspay
+import config
+import database as db
 import math
 import random
 import re
@@ -198,6 +202,7 @@ def _clear_payment_context(context: ContextTypes.DEFAULT_TYPE):
     for key in (
         'pending_order',
         'awaiting_direct_receipt',
+        'awaiting_atlas_amount',
         'awaiting_wallet_topup_amount',
         'awaiting_wallet_topup_receipt',
         'wallet_topup_amount',
@@ -558,6 +563,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = query.data
     user_id = query.from_user.id
 
+    if data != "atlas_topup":
+        context.user_data.pop("awaiting_atlas_amount", None)
+
     # Main menu options
     if data == "check_status":
         await handle_check_status(query, user_id)
@@ -570,13 +578,23 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop('selected_server_id', None)
         context.user_data['server_flow'] = 'gift'
         await handle_buy_service_gift(query, user_id, context)
+    elif data == "atlas_topup" and config.ATLASPAY_API_KEY:
+        _clear_payment_context(context)
+        context.user_data["awaiting_atlas_amount"] = True
+        await query.edit_message_text(
+            "مبلغ شارژ با اطلس‌پی را به تومان وارد کنید (۵۰٬۰۰۰ تا ۲٬۰۰۰٬۰۰۰).",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("بازگشت", callback_data="wallet_menu")]]))
+    elif data.startswith("atlas_check_"):
+        value = data.removeprefix("atlas_check_")
+        if value.isascii() and value.isdigit() and len(value) <= 18:
+            await check_atlas_payment(int(value), context, user_id)
     elif data == "wallet_menu":
         await show_wallet_menu(query, user_id)
     elif data == "referral_info":
         await show_referral_info(query, user_id, context)
     elif data == "wallet_topup":
         await prompt_wallet_topup_amount(query, context)
-    elif data in ("pay_wallet", "pay_direct"):
+    elif data in ("pay_wallet", "pay_direct", "pay_atlas"):
         await handle_payment_method_choice(query, data, user_id, context)
     elif data == "support":
         await handle_support(query, context)
@@ -684,7 +702,7 @@ async def prompt_payment_method(query, context: ContextTypes.DEFAULT_TYPE, order
     await query.edit_message_text(
         f"روش پرداخت برای {order['label']} را انتخاب کنید.{server_info}{expiry_info}\n\n"
         f"مبلغ: {_format_wallet_amount(order['amount'])}",
-        reply_markup=get_payment_method_keyboard(order['back_callback'])
+        reply_markup=get_payment_method_keyboard(order['back_callback'], order['amount'])
     )
 
 
@@ -872,7 +890,6 @@ async def handle_support(query, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_plan_selection(query, plan_data, user_id, context: ContextTypes.DEFAULT_TYPE):
     """Handle the selection of a VPN plan."""
-    import config
     if not config.ALLOW_BUY:
         reply_markup = InlineKeyboardMarkup(get_back_to_main_button())
         await query.edit_message_text("فروش فعال نیست.", reply_markup=reply_markup)
@@ -976,11 +993,137 @@ async def handle_free_trial(query, data, user_id, context: ContextTypes.DEFAULT_
         await query.edit_message_text("خطا در ایجاد هدیه. در صورت تکرار با پشتیبانی تماس بگیرید.", reply_markup=keyboard)
 
 
+async def start_atlas_checkout(user_id, context, order, send):
+    try:
+        text, keyboard = await atlaspay.checkout(user_id, order)
+    except Exception as exc:
+        logger.warning("Atlas Pay checkout failed (%s)", type(exc).__name__)
+        await context.bot.send_message(chat_id=user_id, text="ساخت سفارش اطلس‌پی ممکن نشد. دوباره تلاش کنید.")
+        return
+    _clear_payment_context(context)
+    await send(text, reply_markup=keyboard)
+
+
+ATLAS_MESSAGES = {
+    "waiting": "پرداخت هنوز تأیید نشده است. در صورت واریز مجدد پرداخت نکنید.",
+    "expired": "مهلت پرداخت گذشته است. اگر واریز کرده‌اید با پشتیبانی تماس بگیرید.",
+    "rejected": "پرداخت رد شد. اگر واریز کرده‌اید با پشتیبانی تماس بگیرید.",
+    "cancelled": "سفارش لغو شده است.",
+    "approved": "پرداخت قبلاً تأیید شده است.",
+    "pending": "پرداخت تأیید شد. درخواست برای تحویل دستی به پشتیبانی ارسال شد.",
+    "atlas_review": "پرداخت نیاز به بررسی پشتیبانی دارد. لطفاً مجدد پرداخت نکنید.",
+    "atlas_processing": "پرداخت تأیید شده و در حال پردازش است.",
+}
+
+
+async def notify_atlas_review(context, row, received, reason):
+    amount = f"{received:,}" if received is not None else "نامشخص"
+    for admin in ADMIN_IDS:
+        try:
+            await context.bot.send_message(
+                chat_id=admin,
+                text=(f"⚠️ اطلس‌پی | {reason}\nسفارش {row['order_id']} | پرداخت {row['payment_id']}\n"
+                      f"کاربر {row['user_id']} | مبلغ فاکتور {row['total_toman']:,} تومان\n"
+                      f"مبلغ دریافتی: {amount} تومان\nپیش از تحویل، وضعیت سفارش و سرویس را بررسی کنید."),
+            )
+        except Exception:
+            logger.warning("Atlas Pay admin notification failed for payment %s", row['payment_id'])
+
+
+async def check_atlas_payment(pid, context, requester=None):
+    row = db.get_atlas_order(pid)
+    if not row or (requester is not None and requester != row["user_id"]):
+        return
+    uid = row["user_id"]
+    state = row["status"]
+    if state != "atlas_waiting":
+        if requester:
+            await context.bot.send_message(chat_id=uid, text=ATLAS_MESSAGES.get(state, ATLAS_MESSAGES["atlas_review"]))
+        return
+
+    now = int(time.time())
+    # Continue less frequent checks after expiry, including late manual confirmations.
+    age = now - row["deadline"]
+    delay = 20 if age < 0 else (300 if age <= 6 * 3600 else 3600)
+    db.defer_atlas_order(pid, now + delay)
+    try:
+        state, received = await atlaspay.verify(row, interactive=requester is not None)
+    except Exception as exc:
+        logger.warning("Atlas Pay verification failed for payment %s (%s)", pid, type(exc).__name__)
+        if requester:
+            await context.bot.send_message(chat_id=uid, text="استعلام ممکن نشد. کمی بعد دوباره بررسی کنید.")
+        return
+    if state in ("waiting", "expired"):
+        if state == "expired" and age > 7 * 3600:
+            # Keep the owner's Verify button usable without polling abandoned orders forever.
+            db.defer_atlas_order(pid, 2**62)
+        if requester:
+            await context.bot.send_message(chat_id=uid, text=ATLAS_MESSAGES[state])
+        return
+    record = get_payment_record(pid)
+    if not record:
+        return
+    if state == "disputed":
+        state = "atlas_review"
+    if state in ("pending", "atlas_processing") and record["payment_type"] == "extension":
+        email = record["target_email"]
+        if (not email or get_client_id_by_email(email, uid) != record["target_client_id"]
+                or get_server_for_config(email, uid) != record["server_id"]):
+            state = "atlas_review"
+    if not db.claim_atlas_payment(pid, state, received):
+        return
+    if state == "atlas_processing":
+        try:
+            await deliver_paid_service(record, record["server_id"], context)
+            return
+        except Exception as exc:
+            logger.warning("Atlas Pay fulfillment failed for payment %s (%s)", pid, type(exc).__name__)
+            # A panel write may already have succeeded. Never automatically replay it.
+            if get_payment_record(pid)["status"] == "approved":
+                await notify_atlas_review(context, row, received, "تحویل ثبت شد؛ ارسال پیام ناموفق بود")
+                return
+            state = "atlas_review"
+            update_payment_status(pid, state)
+    if state == "atlas_review":
+        await notify_atlas_review(context, row, received, "نیاز به بررسی دستی")
+    elif state == "pending":
+        for admin in ADMIN_IDS:
+            try:
+                await context.bot.send_message(
+                    chat_id=admin,
+                    text=f"اطلس‌پی تأیید شد | تحویل دستی #{pid}\nکاربر {uid} | {record['plan']} | {record['server_id']}",
+                    reply_markup=get_admin_approval_keyboard(pid),
+                )
+            except Exception:
+                logger.warning("Manual Atlas Pay notification failed for payment %s", pid)
+    text = ATLAS_MESSAGES[state]
+    if state == "approved":
+        text = f"✅ کیف پول شما به مبلغ {row['amount']:,.0f} تومان شارژ شد."
+    await context.bot.send_message(chat_id=uid, text=f"اطلس‌پی #{row['order_id']}\n{text}",
+                                   reply_markup=InlineKeyboardMarkup(get_back_to_main_button()))
+
+
+async def poll_atlas_payments(context):
+    limit = asyncio.Semaphore(4)
+
+    async def check(pid):
+        async with limit:
+            try:
+                await check_atlas_payment(pid, context)
+            except Exception as exc:
+                logger.warning("Atlas Pay check failed for payment %s (%s)", pid, type(exc).__name__)
+
+    await asyncio.gather(*(check(pid) for pid in db.due_atlas_orders(int(time.time()))))
+
+
 async def handle_payment_method_choice(query, data, user_id, context: ContextTypes.DEFAULT_TYPE):
     """Handle wallet or direct payment selection for a pending order."""
     order = context.user_data.get('pending_order')
     payment_message = (query.message.chat_id, query.message.message_id)
     if not order or order.get('payment_message', payment_message) != payment_message:
+        if data == "pay_atlas":
+            # A second tap can arrive after the checkout links replaced this keyboard.
+            return
         await query.edit_message_text(
             "اطلاعات پرداخت یافت نشد.",
             reply_markup=InlineKeyboardMarkup(get_back_to_main_button())
@@ -990,6 +1133,16 @@ async def handle_payment_method_choice(query, data, user_id, context: ContextTyp
     if not _order_is_available(order):
         _clear_payment_context(context)
         await query.edit_message_text("این پلن دیگر در دسترس نیست.", reply_markup=InlineKeyboardMarkup(get_back_to_main_button()))
+        return
+
+    if data == 'pay_atlas':
+        if not atlaspay.eligible(order['amount']) or (order['kind'] == "service" and not config.ALLOW_BUY):
+            await query.edit_message_text("پرداخت با اطلس‌پی برای این سفارش در دسترس نیست.")
+            return
+        if query.message.chat_id != user_id:
+            await query.edit_message_text("لطفاً از گفت‌وگوی خصوصی با ربات استفاده کنید.")
+            return
+        await start_atlas_checkout(user_id, context, order, query.edit_message_text)
         return
 
     if data == 'pay_wallet':
@@ -1294,7 +1447,6 @@ async def handle_admin_callback(query, data, user_id, context: ContextTypes.DEFA
             return
 
         plan_gb = float(plan['gb'])
-        client_id = str(uuid.uuid4())
         suffix = random_suffix()
         email = f"u{target_uid}_{suffix}@vpn"
 
@@ -1756,7 +1908,6 @@ async def prompt_service_policy_referral_percent(query, context: ContextTypes.DE
 
 async def show_buy_allow(query , data):
     """Show the admin menu"""
-    import config
     if data.replace("admin_buy_allow","") == "":
         status_icon = "است ✅" if config.ALLOW_BUY else "نیست ❌"
         await query.edit_message_text(
@@ -2146,6 +2297,18 @@ async def handle_support_message(update: Update, context: ContextTypes.DEFAULT_T
         return
 
     # 2. Existing topup amount logic
+    if context.user_data.get("awaiting_atlas_amount"):
+        value = message_text.strip().replace(",", "").replace("٬", "")
+        if update.message.chat_id != user_id:
+            await update.message.reply_text("لطفاً از گفت‌وگوی خصوصی با ربات استفاده کنید.")
+            return
+        if not value.isdecimal() or len(value) > 7 or not atlaspay.eligible(int(value)):
+            await update.message.reply_text("مبلغ باید بین ۵۰٬۰۰۰ و ۲٬۰۰۰٬۰۰۰ تومان باشد.")
+            return
+        order = _build_order("wallet_topup", "شارژ کیف پول", 0, int(value), "wallet_menu", plan_key="wallet_topup")
+        await start_atlas_checkout(user_id, context, order, update.message.reply_text)
+        return
+
     if context.user_data.get('awaiting_wallet_topup_amount'):
         try:
             wallet_amount = float(message_text.strip())
@@ -2730,7 +2893,6 @@ async def approve_payment(query, payment_id, context: ContextTypes.DEFAULT_TYPE)
 
     user_id = payment_record['user_id']
     plan_name = payment_record['plan']
-    username = payment_record['username']
     payment_type = payment_record['payment_type'] or 'service'
     payment_amount = float(payment_record['amount'] or 0)
     plan_gb = float(payment_record['plan_gb'] or 0)
@@ -2814,99 +2976,9 @@ async def approve_payment(query, payment_id, context: ContextTypes.DEFAULT_TYPE)
         await query.edit_message_text("این هدیه برای تحویل دستی ثبت شده است.")
         return
 
-    is_extension = payment_type == 'extension'
-    extension_email = payment_record['target_email']
-    extension_client_id = payment_record['target_client_id']
-
     try:
-        if is_extension and (not extension_email or not extension_client_id):
-            raise Exception("اطلاعات سرویس برای تمدید ناقص است")
-
-        if is_extension:
-            status = get_client_status(server_id, extension_email)
-            if not status:
-                raise Exception("خطا در دریافت اطلاعات سرویس فعلی")
-
-            if policy['max_config_gb'] > 0 and status['total_gb'] + plan_gb > policy['max_config_gb']:
-                raise Exception(f"تمدید از محدودیت {policy['max_config_gb']} گیگابایت بیشتر می‌شود")
-
-            expiry_time = plan_expiry_ms(expiry_rule, policy, current_expiry_ms=status.get('expiry_time_ms') or 0)
-            success, error_msg = extend_client(server_id, extension_email, extension_client_id, plan_gb, expiry_time)
-            if not success:
-                raise Exception(f"خطا در تمدید سرویس: {error_msg}")
-
-            if not update_config_total_gb(extension_email, user_id, plan_gb):
-                logger.warning(f"Failed to update database for config {extension_email}")
-
-            update_payment_status(payment_id, 'approved')
-
-            vless_link = generate_vless_link(extension_client_id, extension_email, server_id)
-            sub_link = generate_sub_link(status['subId'], server_id)
-
-            await context.bot.send_message(
-                chat_id=user_id,
-                text=f"✅ درخواست تمدید شما تأیید شد!\n\n"
-                     f"حجم {plan_gb} گیگابایت به سرویس شما اضافه شد\n\n"
-                     f"🔗 لینک کانفیگ شما:\n`{vless_link}`\n"
-                     f"🔗 لینک سابسکریپشن شما:\n`{sub_link}`",
-                parse_mode="Markdown",
-                reply_markup=InlineKeyboardMarkup(get_back_to_main_button())
-            )
-
-            await context.bot.send_message(
-                chat_id=query.message.chat_id,
-                text=f"تمدید سرویس {extension_email} با {plan_gb} گیگابایت تأیید شد."
-            )
-        else:
-            if policy['max_config_gb'] > 0 and plan_gb > policy['max_config_gb']:
-                raise Exception(f"پلن از محدودیت {policy['max_config_gb']} گیگابایت بیشتر است")
-
-            client_id = str(uuid.uuid4())
-            suffix = random_suffix()
-            user_identifier = username if username else str(user_id)
-            email = f"{user_identifier}_{suffix}@vpn"
-            if len(email) > 50:
-                email = f"u{user_id}_{suffix}@vpn"
-
-            total_bytes = int(round(plan_gb * (1024 ** 3)))
-            expiry_time = plan_expiry_ms(expiry_rule, policy)
-
-            client_id, error = create_client(server_id, email, total_bytes, expiry_time)
-            if error:
-                raise Exception(f"خطا در ایجاد کانفیگ: {error}")
-
-            save_new_config(user_id, email, client_id, plan_gb, server_id=server_id)
-            referral_applied, referrer_user_id, commission_amount = \
-                credit_referral_bonus_if_first_service_purchase(user_id, payment_amount)
-
-            update_payment_status(payment_id, 'approved')
-            vless_link = generate_vless_link(client_id, email, server_id)
-
-            await context.bot.send_message(
-                chat_id=user_id,
-                text=f"✅ پرداخت شما تأیید شد!\n\n"
-                     f"🔗 لینک کانفیگ:\n`{vless_link}`",
-                parse_mode="Markdown",
-                reply_markup=InlineKeyboardMarkup(get_back_to_main_button())
-            )
-
-            if referral_applied and referrer_user_id:
-                try:
-                    await context.bot.send_message(
-                        chat_id=referrer_user_id,
-                        text=(
-                            f"🎉 دعوت شما باعث اولین خرید یک عضو جدید شد.\n"
-                            f"{_format_price_toman(commission_amount)} به کیف پول شما اضافه شد."
-                        )
-                    )
-                except Exception:
-                    logger.exception("Failed to notify referrer %s", referrer_user_id)
-
-            await context.bot.send_message(
-                chat_id=query.message.chat_id,
-                text=f"پرداخت {payment_id} تأیید شد و کانفیگ برای کاربر ارسال شد."
-            )
-
+        message = await deliver_paid_service(payment_record, server_id, context)
+        await context.bot.send_message(chat_id=query.message.chat_id, text=message)
     except Exception as e:
         logger.error(f"Error approving payment: {str(e)}")
         await context.bot.send_message(
@@ -2914,6 +2986,87 @@ async def approve_payment(query, payment_id, context: ContextTypes.DEFAULT_TYPE)
             text=f"خطا در پردازش پرداخت: {str(e)}",
             reply_markup=get_admin_menu_keyboard(),
         )
+
+
+async def deliver_paid_service(payment_record, server_id, context):
+    """Provision an approved automatic order from its stored snapshot."""
+    payment_id = payment_record["payment_id"]
+    user_id = payment_record["user_id"]
+    username = payment_record["username"]
+    payment_type = payment_record["payment_type"]
+    payment_amount = float(payment_record["amount"] or 0)
+    plan_gb = float(payment_record["plan_gb"] or _parse_plan_gb(payment_record["plan"]))
+    expiry_rule = payment_record["expiry_rule"]
+    policy = get_service_policy()
+    is_extension = payment_type == 'extension'
+    extension_email = payment_record['target_email']
+    extension_client_id = payment_record['target_client_id']
+
+    if is_extension and (not extension_email or not extension_client_id):
+        raise Exception("اطلاعات سرویس برای تمدید ناقص است")
+    if is_extension:
+        status = get_client_status(server_id, extension_email)
+        if not status:
+            raise Exception("خطا در دریافت اطلاعات سرویس فعلی")
+        if policy['max_config_gb'] > 0 and status['total_gb'] + plan_gb > policy['max_config_gb']:
+            raise Exception(f"تمدید از محدودیت {policy['max_config_gb']} گیگابایت بیشتر می‌شود")
+        expiry_time = plan_expiry_ms(expiry_rule, policy, current_expiry_ms=status.get('expiry_time_ms') or 0)
+        success, error_msg = extend_client(server_id, extension_email, extension_client_id, plan_gb, expiry_time)
+        if not success:
+            raise Exception(f"خطا در تمدید سرویس: {error_msg}")
+        if not update_config_total_gb(extension_email, user_id, plan_gb):
+            raise RuntimeError("خطا در ذخیره‌سازی تمدید سرویس")
+        update_payment_status(payment_id, 'approved')
+        vless_link = generate_vless_link(extension_client_id, extension_email, server_id)
+        sub_link = generate_sub_link(status['subId'], server_id) if status.get('subId') else ''
+        await context.bot.send_message(
+            chat_id=user_id,
+            text=f"✅ درخواست تمدید شما تأیید شد!\n\n"
+                 f"حجم {plan_gb} گیگابایت به سرویس شما اضافه شد\n\n"
+                 f"🔗 لینک کانفیگ شما:\n`{vless_link}`\n"
+                 + (f"🔗 لینک سابسکریپشن شما:\n`{sub_link}`" if sub_link else ""),
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(get_back_to_main_button())
+        )
+        return f"تمدید سرویس {extension_email} با {plan_gb} گیگابایت تأیید شد."
+    else:
+        if policy['max_config_gb'] > 0 and plan_gb > policy['max_config_gb']:
+            raise Exception(f"پلن از محدودیت {policy['max_config_gb']} گیگابایت بیشتر است")
+        suffix = random_suffix()
+        user_identifier = username if username else str(user_id)
+        email = f"{user_identifier}_{suffix}@vpn"
+        if len(email) > 50:
+            email = f"u{user_id}_{suffix}@vpn"
+        total_bytes = int(round(plan_gb * (1024 ** 3)))
+        expiry_time = plan_expiry_ms(expiry_rule, policy)
+        client_id, error = create_client(server_id, email, total_bytes, expiry_time)
+        if error:
+            raise Exception(f"خطا در ایجاد کانفیگ: {error}")
+        save_new_config(user_id, email, client_id, plan_gb, server_id=server_id)
+        referral_applied, referrer_user_id, commission_amount = \
+            credit_referral_bonus_if_first_service_purchase(user_id, payment_amount)
+        update_payment_status(payment_id, 'approved')
+        vless_link = generate_vless_link(client_id, email, server_id)
+        await context.bot.send_message(
+            chat_id=user_id,
+            text=f"✅ پرداخت شما تأیید شد!\n\n"
+                 f"🔗 لینک کانفیگ:\n`{vless_link}`",
+            parse_mode="Markdown",
+            reply_markup=InlineKeyboardMarkup(get_back_to_main_button())
+        )
+        if referral_applied and referrer_user_id:
+            try:
+                await context.bot.send_message(
+                    chat_id=referrer_user_id,
+                    text=(
+                        f"🎉 دعوت شما باعث اولین خرید یک عضو جدید شد.\n"
+                        f"{_format_price_toman(commission_amount)} به کیف پول شما اضافه شد."
+                    )
+                )
+            except Exception:
+                logger.exception("Failed to notify referrer %s", referrer_user_id)
+        return f"پرداخت {payment_id} تأیید شد و کانفیگ برای کاربر ارسال شد."
+
 
 async def reject_payment(query, payment_id, context: ContextTypes.DEFAULT_TYPE):
     """Reject a payment and notify the user"""
@@ -3181,6 +3334,11 @@ async def set_chat_menu_button(application):
 async def configure_bot(application):
     await set_bot_commands(application)
     await set_chat_menu_button(application)
+    if config.ATLASPAY_API_KEY:
+        for pid in db.interrupted_atlas_payments():
+            row = db.get_atlas_order(pid)
+            await notify_atlas_review(application, row, row["received_toman"], "پردازش هنگام راه‌اندازی متوقف شده بود")
+        application.job_queue.run_repeating(poll_atlas_payments, interval=25, first=2)
 
 async def handle_server_selection(query, data, user_id, context):
     """Store the user's server choice and proceed to plans or gift."""

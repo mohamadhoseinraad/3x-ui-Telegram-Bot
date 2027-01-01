@@ -2,6 +2,8 @@
 Menu structures and keyboard layouts for the Telegram bot
 """
 import math
+import config
+import atlaspay
 import time
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
@@ -116,14 +118,20 @@ def get_support_keyboard():
 
 
 def get_wallet_keyboard():
-    return InlineKeyboardMarkup([
+    rows = []
+    if config.ATLASPAY_API_KEY:
+        rows.append([InlineKeyboardButton("💳 شارژ با اطلس‌پی", callback_data="atlas_topup")])
+    return InlineKeyboardMarkup(rows + [
         [InlineKeyboardButton("➕ شارژ کیف پول", callback_data="wallet_topup")],
         [InlineKeyboardButton("🔙 بازگشت", callback_data="back_to_main")]
     ])
 
 
-def get_payment_method_keyboard(back_callback="back_to_main"):
-    return InlineKeyboardMarkup([
+def get_payment_method_keyboard(back_callback="back_to_main", amount=0):
+    rows = []
+    if atlaspay.eligible(amount):
+        rows.append([InlineKeyboardButton("💳 پرداخت با اطلس‌پی", callback_data="pay_atlas")])
+    return InlineKeyboardMarkup(rows + [
         [InlineKeyboardButton("💰 پرداخت با کیف پول", callback_data="pay_wallet")],
         [InlineKeyboardButton("💳 پرداخت مستقیم", callback_data="pay_direct")],
         [InlineKeyboardButton("🔙 بازگشت", callback_data=back_callback)]

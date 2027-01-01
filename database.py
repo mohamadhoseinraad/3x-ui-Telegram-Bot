@@ -2,6 +2,7 @@
 Database operations for the VPN bot
 """
 import sqlite3
+from contextlib import closing
 import logging
 from datetime import datetime, timedelta
 from config import DB_FILE
@@ -301,6 +302,19 @@ def init_db():
             logger.info("Adding %s column to payments table", column_name)
             cursor.execute(f'ALTER TABLE payments ADD COLUMN {column_name} {column_definition}')
 
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS atlas_orders (
+            payment_id INTEGER PRIMARY KEY REFERENCES payments(payment_id),
+            order_id INTEGER UNIQUE NOT NULL,
+            merchant_ref TEXT UNIQUE NOT NULL,
+            total_toman INTEGER NOT NULL,
+            deadline INTEGER NOT NULL,
+            next_check INTEGER NOT NULL DEFAULT 0,
+            received_toman INTEGER
+        )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS atlas_due ON atlas_orders(next_check)")
+
     cursor.execute('''
     CREATE TABLE IF NOT EXISTS tickets (
         ticket_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -459,6 +473,7 @@ def adjust_wallet_balance(user_id, amount):
     conn = sqlite3.connect(DB_FILE)
     cursor = conn.cursor()
 
+    conn.execute("BEGIN IMMEDIATE")
     cursor.execute(
         'SELECT COALESCE(wallet_balance, 0) FROM users WHERE user_id = ?',
         (user_id,)
@@ -2085,3 +2100,73 @@ def search_users(query, limit=20):
     rows = [dict(r) for r in cursor.fetchall()]
     conn.close()
     return rows
+
+
+def save_atlas_order(user_id, order, ref, order_id, total, deadline):
+    """Keep the plan snapshot out of the admin receipt queue until verified."""
+    with closing(sqlite3.connect(DB_FILE)) as conn, conn:
+        pid = _insert_payment_request(
+            conn, user_id, order['label'], f"text:Atlas Pay #{order_id}", order['kind'],
+            order['amount'], order.get('email'), order.get('client_id'), order.get('plan_key'),
+            order.get('gb', 0), order.get('server_id'), order.get('expiry_rule'),
+        )
+        conn.execute("UPDATE payments SET status='atlas_waiting' WHERE payment_id=?", (pid,))
+        conn.execute("""
+            INSERT INTO atlas_orders(payment_id, order_id, merchant_ref, total_toman, deadline)
+            VALUES (?, ?, ?, ?, ?)
+        """, (pid, order_id, ref, total, deadline))
+        return pid
+
+
+def get_atlas_order(pid):
+    with closing(sqlite3.connect(DB_FILE)) as conn:
+        conn.row_factory = sqlite3.Row
+        return conn.execute("""
+            SELECT a.*, p.user_id, p.status, p.payment_type, p.server_id, p.amount
+            FROM atlas_orders a JOIN payments p USING(payment_id) WHERE payment_id=?
+        """, (pid,)).fetchone()
+
+
+def due_atlas_orders(now):
+    with closing(sqlite3.connect(DB_FILE)) as conn:
+        return [r[0] for r in conn.execute("""
+            SELECT payment_id FROM atlas_orders JOIN payments USING(payment_id)
+            WHERE status='atlas_waiting' AND next_check<=?
+            ORDER BY next_check, payment_id LIMIT 40
+        """, (now,))]
+
+
+def defer_atlas_order(pid, next_check):
+    with closing(sqlite3.connect(DB_FILE)) as conn, conn:
+        conn.execute("UPDATE atlas_orders SET next_check=? WHERE payment_id=?", (next_check, pid))
+
+
+def claim_atlas_payment(pid, state, received=None):
+    """Only one verifier can claim a payment. Credit a top-up in that same transaction."""
+    with closing(sqlite3.connect(DB_FILE)) as conn, conn:
+        changed = conn.execute("""
+            UPDATE payments SET status=?, approved_at=CASE WHEN ?='approved' THEN CURRENT_TIMESTAMP END
+            WHERE payment_id=? AND status='atlas_waiting'
+        """, (state, state, pid)).rowcount
+        if not changed:
+            return False
+        conn.execute("UPDATE atlas_orders SET received_toman=? WHERE payment_id=?", (received, pid))
+        if state == 'approved':
+            row = conn.execute("""
+                SELECT user_id, amount FROM payments WHERE payment_id=? AND payment_type='wallet_topup'
+            """, (pid,)).fetchone()
+            if not row or not conn.execute("""
+                UPDATE users SET wallet_balance=COALESCE(wallet_balance, 0)+? WHERE user_id=?
+            """, (row[1], row[0])).rowcount:
+                raise ValueError("Invalid Atlas Pay wallet target")
+        return True
+
+
+def interrupted_atlas_payments():
+    """Recover interrupted external writes for reconciliation, never automatic retry."""
+    with closing(sqlite3.connect(DB_FILE)) as conn, conn:
+        return [r[0] for r in conn.execute("""
+            UPDATE payments SET status='atlas_review'
+            WHERE status='atlas_processing' AND payment_id IN (SELECT payment_id FROM atlas_orders)
+            RETURNING payment_id
+        """)]

@@ -88,3 +88,30 @@ PY
 Add targeted checks for the flow being changed. For Telegram handlers, use synthetic updates and mock outbound methods on the context bot. For Flask forms, use `app.test_client()` and a temporary database. For multi-server changes, include two server IDs and an existing config on the second server so a mistaken default can be detected.
 
 Run the Telegram plan regression tests from the project root with `BOT_TOKEN='' SERVERS_JSON='' XUI_URL='' ADMIN_IDS=1 python -m unittest discover -s tests`.
+
+## Atlas Pay in Telegram
+
+Set `ATLASPAY_API_KEY` in the deployment's private `.env` and recreate the bot
+with an image containing the updated requirements. An empty key hides the new
+payment option and stops status checks. Keep the key configured while orders
+are outstanding. The bot contacts `https://api.atlaspay.space/api/v1` directly
+over HTTPS. No incoming webhook or new public port is needed.
+
+- On a purchase or extension, select **پرداخت با اطلس‌پی**. For top-ups choose
+  **کیف پول → شارژ با اطلس‌پی**. The default accepted range is 50,000 to
+  2,000,000 whole toman. The hosted page shows payment details. The customer
+  should transfer the exact gateway total. Only the base amount counts toward
+  the wallet or referral calculation.
+- The SQLite initialization adds `atlas_orders` and links it to the existing
+  payment snapshot. The bot checks active invoices about every 25 seconds,
+  then less frequently after the deadline. It stops polling orders still marked
+  expired after seven hours past the deadline. The owner's **بررسی پرداخت**
+  button can still verify late payments after that.
+- Unverified payments stay out of the admin approval queue. Verified payments
+  on manual servers enter the existing manual fulfillment queue. Wallet credits
+  are committed atomically. For automatic servers, a single verifier claims
+  the order before making an external panel request.
+- An admin alert for `atlas_review` requires manual reconciliation. Compare the
+  provider order ID, received amount and the local payment ID with the panel's
+  actual client and quota before taking action. A partial payment or interrupted
+  panel write never triggers automatic redelivery. The bot does not issue refunds.

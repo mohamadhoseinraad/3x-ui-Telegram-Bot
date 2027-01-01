@@ -39,6 +39,7 @@ ADMIN_IDS = [int(x.strip()) for x in _admin_ids.split(",") if x.strip()]
 
 # Bot configuration
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+ATLASPAY_API_KEY = os.getenv("ATLASPAY_API_KEY", "").strip()
 BOT_ID = os.getenv("BOT_ID", "")
 TELEGRAM_PROXY_URL = os.getenv("TELEGRAM_PROXY_URL", "").strip()
 if TELEGRAM_PROXY_URL:
