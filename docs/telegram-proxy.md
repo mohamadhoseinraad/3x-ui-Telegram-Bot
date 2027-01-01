@@ -4,7 +4,29 @@ The bot uses outbound long polling. It needs no public webhook or inbound bot po
 Set `TELEGRAM_PROXY_URL` in the deployment's `.env` to an existing HTTP CONNECT
 or SOCKS5 proxy that can reach Telegram. Leave it empty for normal operation.
 The setting covers polling, replies, uploads and scheduled notifications.
-3x-ui requests continue to connect directly.
+3x-ui requests connect directly by default.
+
+## Optional 3x-ui routing
+
+Keep `XUI_USE_PROXY=false` for a panel on the same host. To reuse the Telegram
+proxy for every panel, set `XUI_USE_PROXY=true` and leave `XUI_PROXY_SERVER_IDS`
+empty. For mixed deployments, list only the remote server IDs from the servers
+table, for example
+
+```dotenv
+XUI_USE_PROXY=true
+XUI_PROXY_SERVER_IDS=remote1,remote2
+```
+
+This applies to login, client operations and traffic checks across the bot, web
+panel and Mini App. SOCKS5 resolves names through the proxy. Use HTTPS for
+remote panel URLs. A missing proxy URL prevents startup when enabled, and
+failed proxy requests do not fall back to direct connections.
+
+Recreate affected containers after changing settings. The Linux override below
+only gives the bot access to host loopback. For web and Mini App access to the
+same proxy, use a proxy reachable on their private Docker network as described
+below. A loopback panel URL through a remote proxy points to the proxy's host.
 
 ## Linux host with a loopback proxy
 

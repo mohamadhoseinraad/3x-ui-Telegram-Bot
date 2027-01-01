@@ -8,6 +8,7 @@ import time
 from datetime import datetime
 import uuid
 from urllib.parse import quote
+import config
 from database import get_server, get_active_servers
 
 logger = logging.getLogger(__name__)
@@ -56,6 +57,13 @@ def _get_session(server_id, force_refresh=False):
             'config': srv,
         }
         state['session'].trust_env = False
+        selected = config.XUI_PROXY_SERVER_IDS
+        if config.XUI_USE_PROXY and (not selected or str(server_id) in selected):
+            # Requests uses socks5h for DNS resolution through the proxy.
+            proxy = config.TELEGRAM_PROXY_URL
+            if proxy.lower().startswith("socks5://"):
+                proxy = "socks5h://" + proxy[len("socks5://"):]
+            state['session'].proxies.update({"http": proxy, "https": proxy})
         state['session'].headers.update({'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest'})
         _server_sessions[server_id] = state
     else:

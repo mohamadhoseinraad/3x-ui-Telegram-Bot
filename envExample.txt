@@ -1,7 +1,11 @@
 BOT_TOKEN=TELBOT_TOKEN
-# Optional Telegram-only proxy, e.g. socks5://127.0.0.1:1080 or http://127.0.0.1:8080
+# Optional Telegram proxy, e.g. socks5://127.0.0.1:1080 or http://127.0.0.1:8080
 # For a proxy on the Linux host's loopback, see docs/telegram-proxy.md.
 TELEGRAM_PROXY_URL=
+# Reuse this proxy for 3x-ui API calls. Keep false for a local panel.
+XUI_USE_PROXY=false
+# Optional comma-separated server IDs. Empty selects all when enabled.
+XUI_PROXY_SERVER_IDS=
 ADMIN_IDS=TELEGRAM_USERID,TELEGRAM_USERID
 
 

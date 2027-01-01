@@ -138,3 +138,35 @@ class PanelTests(unittest.TestCase):
             self.assertEqual(create.call_args.args[0], "new")
             self.assertEqual(create.call_args.args[2], 3 * GB)
         self.assertEqual(database.get_config_by_client_id("test-uuid")["server_id"], "new")
+
+
+class PanelProxyTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(api._server_sessions, clear=True))
+        self.enterContext(patch.object(api, "get_server", return_value={"url": "https://panel.invalid"}))
+        self.enterContext(patch.object(api.config, "XUI_PROXY_SERVER_IDS", set()))
+        self.enterContext(patch.object(api.config, "TELEGRAM_PROXY_URL", "socks5://127.0.0.1:1080"))
+
+    def routes(self, sid):
+        session, _ = api._get_session(sid)
+        self.addCleanup(session.close)
+        self.assertFalse(session.trust_env)
+        return session.proxies
+
+    @patch.object(api.config, "XUI_USE_PROXY", False)
+    def test_telegram_only(self):
+        self.assertEqual(self.routes("local"), {})
+
+    @patch.object(api.config, "XUI_USE_PROXY", True)
+    def test_selected_panels_with_remote_dns(self):
+        api.config.XUI_PROXY_SERVER_IDS.add("remote")
+        self.assertEqual(self.routes("local"), {})
+        proxy = "socks5h://127.0.0.1:1080"
+        self.assertEqual(self.routes("remote"), {"http": proxy, "https": proxy})
+
+    @patch.object(api.config, "XUI_USE_PROXY", True)
+    @patch.object(api.config, "TELEGRAM_PROXY_URL", "http://127.0.0.1:8080")
+    def test_http_proxy_for_all_panels(self):
+        for sid in ("one", "two"):
+            self.assertEqual(self.routes(sid), {"http": api.config.TELEGRAM_PROXY_URL,
+                                               "https": api.config.TELEGRAM_PROXY_URL})
