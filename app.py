@@ -8,7 +8,7 @@ import sqlite3
 import string
 import time
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime
 from functools import wraps
 
 from flask import Flask, flash, redirect, render_template, request, session, url_for
@@ -16,7 +16,9 @@ from flask import make_response
 from werkzeug.security import check_password_hash, generate_password_hash
 
 import config
-from config import ADMIN_IDS, BOT_ID, DB_FILE, HOST, IPDOMAIN, PORT, SNI, get_payment_msg
+from config import ADMIN_IDS, BOT_ID, DB_FILE, get_payment_msg
+from plan_expiry import plan_expiry_ms
+from service_links import generate_vless_link
 from database import (
     add_ticket_message,
     consume_invite_code,
@@ -37,6 +39,9 @@ from database import (
     save_vpn_plan,
     delete_vpn_plan,
     get_user_configs,
+    get_server_for_config,
+    get_active_payment_cards,
+    get_config_by_client_id,
     get_user_tickets,
     has_web_accounts,
     get_service_policy,
@@ -59,7 +64,10 @@ from database import (
 )
 from db_utils import delete_config_by_client_id, get_all_db_configs
 from menus import VPN_PLANS, build_vpn_plans
-from xui_api import create_client, delete_client, extend_client, get_all_clients, get_client_status
+from xui_api import (
+    create_client, default_server_id, delete_client, extend_client,
+    get_all_clients_multi_server, get_client_status,
+)
 from translations import translate
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
@@ -89,14 +97,6 @@ def set_lang(lang):
 
 def random_suffix(length=6):
     return "".join(random.choices(string.ascii_lowercase + string.digits, k=length))
-
-
-def generate_vless_link(client_id, email):
-    return (
-        f"vless://{client_id}@{IPDOMAIN}:{PORT}"
-        f"?{VLESS_TEXT}"
-        f"#{email}"
-    )
 
 
 def current_user_id():
@@ -363,7 +363,8 @@ def configs_view():
     rendered = []
     for conf in configs:
         _config_id, email, client_id, total_gb, _active = conf
-        status = get_client_status(email)
+        server_id = get_server_for_config(email, user_id) or default_server_id()
+        status = get_client_status(server_id, email)
         if status:
             update_config_active_status(email, user_id, status["is_active"])
             rendered.append(
@@ -375,7 +376,7 @@ def configs_view():
                     "remaining_time_display": status["remaining_time_display"],
                     "expiry_date": status["expiry_date"],
                     "is_active": status["is_active"],
-                    "vless_link": generate_vless_link(client_id, email),
+                    "vless_link": generate_vless_link(client_id, email, server_id),
                 }
             )
         else:
@@ -388,7 +389,7 @@ def configs_view():
                     "remaining_time_display": "Unknown",
                     "expiry_date": "Unknown",
                     "is_active": False,
-                    "vless_link": generate_vless_link(client_id, email),
+                    "vless_link": generate_vless_link(client_id, email, server_id),
                 }
             )
 
@@ -424,13 +425,14 @@ def free_trial():
     total_bytes = gb_amount * (1024 ** 3)
     expiry_time = policy['global_expiry_time_ms']
 
-    client_id, error = create_client(email, total_bytes, expiry_time)
+    server_id = default_server_id()
+    client_id, error = create_client(server_id, email, total_bytes, expiry_time)
     if error:
         flash(f"Failed to create trial: {error}", "error")
         return redirect(url_for("dashboard"))
 
-    save_new_config(user_id, email, client_id, gb_amount)
-    vless_link = generate_vless_link(client_id, email)
+    save_new_config(user_id, email, client_id, gb_amount, server_id)
+    vless_link = generate_vless_link(client_id, email, server_id)
     flash(f"Trial created. Config: {vless_link}", "success")
     return redirect(url_for("configs_view"))
 
@@ -471,15 +473,17 @@ def buy_service():
             None,
             plan_key=plan_key,
             plan_gb=plan.get("gb"),
+            server_id=default_server_id(),
         )
         flash(f"Payment request #{payment_id} submitted and waiting for admin approval.", "success")
         return redirect(url_for("dashboard"))
 
+    cards = get_active_payment_cards()
     return render_template(
         "buy.html",
         plans=build_vpn_plans(get_service_policy()),
         allow_buy=config.ALLOW_BUY,
-        payment_msg=get_payment_msg(),
+        payment_msg=get_payment_msg(cards) if cards else "",
     )
 
 
@@ -527,24 +531,14 @@ def extend_config_request():
         plan = plans[plan_key]
         plan_gb = int(plan.get("gb", gb_amount))
         amount = plan.get("price")
-        plan_name = f"تمدید {plan_gb}GB"
-        receipt_payload = f"EXT::{email}::{client_id}::{receipt_text}"
-        payment_id = save_payment_request(
-            user_id,
-            plan_name,
-            receipt_payload,
-            "web",
-            amount,
-            None,
-            None,
-            plan_key=plan_key,
-            plan_gb=plan_gb,
-        )
     else:
-        # Keep extension details encoded in plan+receipt so it survives process restarts.
-        plan_name = f"تمدید {gb_amount}GB"
-        receipt_payload = f"EXT::{email}::{client_id}::{receipt_text}"
-        payment_id = save_payment_request(user_id, plan_name, receipt_payload, "web")
+        plan_gb = gb_amount
+        amount = 0
+    payment_id = save_payment_request(
+        user_id, f"تمدید {plan_gb}GB", f"EXT::{email}::{client_id}::{receipt_text}",
+        "extension", amount, email, client_id, plan_key=plan_key or None, plan_gb=plan_gb,
+        server_id=get_server_for_config(email, user_id) or default_server_id(),
+    )
     flash(f"Extension payment request #{payment_id} submitted.", "success")
     return redirect(url_for("configs_view"))
 
@@ -741,26 +735,8 @@ def approve_payment_web(payment_id):
         flash("Complete manual gifts in the Telegram admin panel.", "error")
         return redirect(url_for("admin_pending"))
     payment_amount = float(payment_record["amount"] or 0)
-    plan_gb = payment_amount if payment_amount > 0 else _parse_plan_gb(plan_name)
+    plan_gb = float(payment_record["plan_gb"] or _parse_plan_gb(plan_name))
     policy = get_service_policy()
-
-    # Normalize and log values for debugging approval issues
-    # try:
-    #     plan_gb = float(plan_gb)
-    # except Exception:
-    #     logger.warning("Could not coerce plan_gb to float: %r", plan_gb)
-    #     try:
-    #         plan_gb = float(int(plan_gb))
-    #     except Exception:
-    #         plan_gb = 0.0
-
-    logger.info(
-        "approve_payment_web: payment_id=%s plan_name=%r plan_gb=%s policy_max=%s",
-        payment_id,
-        plan_name,
-        plan_gb,
-        policy.get("max_config_gb"),
-    )
 
     if payment_type == "wallet_topup":
         success, new_balance = adjust_wallet_balance(user_id, payment_amount)
@@ -780,18 +756,30 @@ def approve_payment_web(payment_id):
     extension_client_id = payment_record["target_client_id"]
 
     try:
+        if plan_gb <= 0:
+            raise RuntimeError("Missing service quota")
+        server_id = payment_record["server_id"]
+        if payment_type == "web" and (payment_record["receipt_file_id"] or "").startswith("EXT::"):
+            _, extension_email, extension_client_id, _ = payment_record["receipt_file_id"].split("::", 3)
+            is_extension = True
         if is_extension and (not extension_email or not extension_client_id):
             raise RuntimeError("Stored extension details are incomplete")
 
         if is_extension:
-            status = get_client_status(extension_email)
+            config_row = get_config_by_client_id(extension_client_id)
+            if not config_row or config_row["user_id"] != user_id or config_row["email"] != extension_email:
+                raise RuntimeError("Extension target does not belong to this user")
+            server_id = config_row["server_id"] or server_id or default_server_id()
+            status = get_client_status(server_id, extension_email)
             if not status:
                 raise RuntimeError("Could not find client information")
 
             if policy['max_config_gb'] > 0 and status['total_gb'] + plan_gb > policy['max_config_gb']:
                 raise RuntimeError(f"Extension exceeds the configured limit of {policy['max_config_gb']} GB")
 
-            success, error_msg = extend_client(extension_email, extension_client_id, plan_gb, policy['global_expiry_time_ms'])
+            expiry_time = plan_expiry_ms(payment_record["expiry_rule"], policy,
+                                         current_expiry_ms=status["expiry_time_ms"])
+            success, error_msg = extend_client(server_id, extension_email, extension_client_id, plan_gb, expiry_time)
             if not success:
                 raise RuntimeError(error_msg or "Failed to extend client")
 
@@ -809,13 +797,14 @@ def approve_payment_web(payment_id):
                 email = f"u{user_id}_{suffix}@vpn"
 
             total_bytes = int(round(plan_gb * (1024 ** 3)))
-            expiry_time = policy['global_expiry_time_ms']
+            server_id = server_id or default_server_id()
+            expiry_time = plan_expiry_ms(payment_record["expiry_rule"], policy)
 
-            client_id, error = create_client(email, total_bytes, expiry_time)
+            client_id, error = create_client(server_id, email, total_bytes, expiry_time)
             if error:
                 raise RuntimeError(error)
 
-            save_new_config(user_id, email, client_id, plan_gb)
+            save_new_config(user_id, email, client_id, plan_gb, server_id)
             referral_applied, referrer_user_id, commission_amount = credit_referral_bonus_if_first_service_purchase(user_id, payment_amount)
             update_payment_status(payment_id, "approved")
             flash(f"Payment #{payment_id} approved and config created.", "success")
@@ -899,7 +888,7 @@ def admin_tickets():
 @login_required
 @admin_required
 def admin_clients():
-    xui_clients = get_all_clients() or []
+    xui_clients = get_all_clients_multi_server() or []
     db_clients = get_all_db_configs() or []
 
     merged = {}
@@ -954,8 +943,16 @@ def admin_clients():
 @login_required
 @admin_required
 def admin_delete_client(client_id):
-    xui_ok, xui_error = delete_client(client_id)
-    db_ok = delete_config_by_client_id(client_id)
+    row = get_config_by_client_id(client_id)
+    server_id = row and row["server_id"]
+    if not server_id:
+        matches = [c["server_id"] for c in get_all_clients_multi_server() if c.get("id") == client_id]
+        if len(matches) != 1:
+            flash("Cannot identify a unique panel client.", "error")
+            return redirect(url_for("admin_clients"))
+        server_id = matches[0]
+    xui_ok, xui_error = delete_client(server_id, client_id)
+    db_ok = xui_ok and delete_config_by_client_id(client_id)
 
     if xui_ok:
         message = f"Client {client_id[:8]}... deleted from XUI"
@@ -987,8 +984,13 @@ def admin_extend_all():
         email = conf["email"]
         client_id = conf["client_id"]
         user_id = conf["user_id"]
-        success, _error = extend_client(email, client_id, 0, timedelta(days=days))
-        db_ok = update_config_total_gb(email, user_id, 0)
+        server_id = conf["server_id"] or default_server_id()
+        status = get_client_status(server_id, email)
+        if not status:
+            continue
+        expiry = max(int(time.time() * 1000), status["expiry_time_ms"]) + days * 86400000
+        success, _error = extend_client(server_id, email, client_id, 0, expiry)
+        db_ok = success and update_config_total_gb(email, user_id, 0)
         if success and db_ok:
             updated += 1
 

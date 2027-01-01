@@ -7,6 +7,7 @@ import logging
 import time
 from datetime import datetime
 import uuid
+from urllib.parse import quote
 from database import get_server, get_active_servers
 
 logger = logging.getLogger(__name__)
@@ -29,6 +30,9 @@ def _get_server_config(server_id):
     if not srv:
         logger.error(f"Server not found: {server_id}")
         return None
+    if srv.get("type") == "manual":
+        return None
+    srv["url"] = srv["url"].rstrip("/")
     return srv
 
 
@@ -44,7 +48,7 @@ def _get_session(server_id, force_refresh=False):
         return None, None
 
     state = _server_sessions.get(server_id)
-    if state is None or force_refresh:
+    if state is None or force_refresh or state['config'] != srv:
         state = {
             'session': requests.Session(),
             'authenticated': False,
@@ -52,6 +56,7 @@ def _get_session(server_id, force_refresh=False):
             'config': srv,
         }
         state['session'].trust_env = False
+        state['session'].headers.update({'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest'})
         _server_sessions[server_id] = state
     else:
         # Refresh config in case it changed
@@ -76,29 +81,72 @@ def login_to_xui(server_id, force=False):
     url = f"{srv['url']}/login"
     data = {"username": srv['username'], "password": srv['password']}
 
+    state["authenticated"] = False
     try:
-        response = session.post(url, json=data, timeout=20)
-        if response.ok:
-            state['authenticated'] = True
-            state['last_login'] = current_time
-            logger.info(f"Logged in to server '{server_id}'")
-            return True
-        else:
-            state['authenticated'] = False
-            logger.error(f"Login failed for '{server_id}' status={response.status_code}")
+        session.headers.pop("X-CSRF-Token", None)
+        token_url = f"{srv['url']}/csrf-token"
+        token = _csrf_token(session, token_url)
+        if token:
+            session.headers["X-CSRF-Token"] = token
+        response = session.post(url, json=data, timeout=20, allow_redirects=False)
+        if response.status_code != 200 or response.json().get("success") is not True:
             return False
-    except Exception as e:
-        state['authenticated'] = False
-        logger.error(f"Login exception for '{server_id}': {e}")
+        if token:
+            # Login can rotate the session cookie and its token.
+            session.headers["X-CSRF-Token"] = _csrf_token(session, token_url) or token
+
+        # Probe a read-only route. Never discover the version by replaying a write.
+        probe = session.get(f"{srv['url']}/panel/api/clients/list", timeout=20, allow_redirects=False)
+        if (probe.status_code == 404 or probe.is_redirect
+                or (probe.ok and "text/html" in probe.headers.get("Content-Type", ""))):
+            state["clients_api"] = False
+        else:
+            probe.raise_for_status()
+            state["clients_api"] = probe.json().get("success") is True
+            if not state["clients_api"]:
+                return False
+        state.update(authenticated=True, last_login=current_time)
+        return True
+    except (requests.RequestException, ValueError, AttributeError):
+        logger.warning("Panel authentication failed for %s", server_id)
         return False
 
 
+def _csrf_token(session, url):
+    response = session.get(url, timeout=10, allow_redirects=False)
+    if response.status_code == 404 or response.is_redirect:
+        return None
+    response.raise_for_status()
+    try:
+        token = response.json().get("obj")
+    except ValueError:
+        return None  # Some legacy panels serve HTML for unknown paths.
+    return token if isinstance(token, str) else None
+
+
 def ensure_authenticated(server_id):
-    """Ensure session is authenticated for the given server."""
-    state = _server_sessions.get(server_id)
-    if state and state.get('authenticated'):
-        return True
     return login_to_xui(server_id)
+
+
+def _request(server_id, method, path, **kwargs):
+    state = _server_sessions[server_id]
+    url = f"{state['config']['url']}/panel/api/{path}"
+    send = getattr(state["session"], method)
+    response = send(url, timeout=20, allow_redirects=False, **kwargs)
+    if response.status_code in (401, 403):
+        if login_to_xui(server_id, force=True) and _server_sessions[server_id] is state:
+            response = send(url, timeout=20, allow_redirects=False, **kwargs)
+    response.raise_for_status()
+    return response.json()
+
+
+def _v3_clients(server_id, srv):
+    result = _request(server_id, "get", "clients/list")
+    if not result.get("success"):
+        raise ValueError("Could not list clients")
+    for row in result["obj"]:
+        if int(srv["inbound_id"]) in row["inboundIds"] and row.get("uuid"):
+            yield dict(row, id=row["uuid"])
 
 
 def get_client_status(server_id, email):
@@ -106,25 +154,18 @@ def get_client_status(server_id, email):
     if not ensure_authenticated(server_id):
         return None
 
-    session, srv = _get_session(server_id)
-    if not session or not srv:
-        return None
-
-    response = session.get(f"{srv['url']}/panel/api/inbounds/getClientTraffics/{email}", timeout=10)
-    if response.status_code == 401:
-        if login_to_xui(server_id, force=True):
-            response = session.get(f"{srv['url']}/panel/api/inbounds/getClientTraffics/{email}", timeout=10)
-        else:
-            return None
-
-    if not response.ok:
-        return None
-
     try:
-        data = response.json().get('obj', {})
-        if not data:
+        route = "clients/traffic" if _server_sessions[server_id]["clients_api"] else "inbounds/getClientTraffics"
+        result = _request(server_id, "get", f"{route}/{quote(email, safe='')}")
+        if not result.get("success") or not result.get("obj"):
             return None
+        return _status(server_id, email, result["obj"])
+    except (requests.RequestException, ValueError, KeyError):
+        return None
 
+
+def _status(server_id, email, data):
+    try:
         total_bytes = data.get('total', 0)
         used_bytes = data.get('up', 0) + data.get('down', 0)
         remaining_bytes = max(0, total_bytes - used_bytes)
@@ -166,9 +207,7 @@ def create_client(server_id, email, total_gb, expiry_time_ms, *, require_confirm
     if not ensure_authenticated(server_id):
         return None, f"Failed to login to server '{server_id}'"
 
-    session, srv = _get_session(server_id)
-    if not session or not srv:
-        return None, "Server not found"
+    srv = _server_sessions[server_id]["config"]
 
     client_id = str(uuid.uuid4())
     total_gb = int(total_gb)
@@ -182,7 +221,6 @@ def create_client(server_id, email, total_gb, expiry_time_ms, *, require_confirm
             "totalGB": total_gb,
             "expiryTime": expiry_time_ms,
             "enable": True,
-            "tgId": "",
             "subId": str(uuid.uuid4())[:16],
             "reset": 0
         }]
@@ -193,22 +231,15 @@ def create_client(server_id, email, total_gb, expiry_time_ms, *, require_confirm
         "settings": json.dumps(settings, ensure_ascii=False)
     }
 
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
-
     try:
-        response = session.post(
-            f"{srv['url']}/panel/api/inbounds/addClient",
-            headers=headers, json=payload, timeout=20
-        )
-        if response.status_code == 401:
-            if login_to_xui(server_id, force=True):
-                response = session.post(
-                    f"{srv['url']}/panel/api/inbounds/addClient",
-                    headers=headers, json=payload, timeout=20
-                )
-
-        response.raise_for_status()
-        data = response.json()
+        path = "inbounds/addClient"
+        if _server_sessions[server_id]["clients_api"]:
+            path = "clients/add"
+            client = dict(settings["clients"][0], tgId=0)
+            payload = {"client": client, "inboundIds": [int(srv["inbound_id"])]}
+        data = _request(server_id, "post", path, json=payload)
+        if require_confirmed_result and not isinstance(data.get("success"), bool):
+            raise ClientCreationUncertain("Missing creation result")
         if not data.get("success"):
             return None, data.get("msg", "Error adding client")
 
@@ -227,9 +258,7 @@ def extend_client(server_id, email, client_id, additional_gb, new_expiry_time_ms
     if not ensure_authenticated(server_id):
         return False, f"Failed to login to server '{server_id}'"
 
-    session, srv = _get_session(server_id)
-    if not session or not srv:
-        return False, "Server not found"
+    srv = _server_sessions[server_id]["config"]
 
     client_status = get_client_status(server_id, email)
     if not client_status:
@@ -239,7 +268,7 @@ def extend_client(server_id, email, client_id, additional_gb, new_expiry_time_ms
     new_total_gb = current_total_gb + additional_gb
     total_bytes = int(new_total_gb * (1024 ** 3))
 
-    expiry_time_ms = int(new_expiry_time_ms)
+    expiry_time_ms = int(new_expiry_time_ms if new_expiry_time_ms is not None else client_status["expiry_time_ms"])
 
     settings = {
         "clients": [{
@@ -250,8 +279,7 @@ def extend_client(server_id, email, client_id, additional_gb, new_expiry_time_ms
             "totalGB": total_bytes,
             "expiryTime": expiry_time_ms,
             "enable": True,
-            "tgId": "",
-            "subId": client_id[:16],
+            "subId": client_status.get("subId") or client_id[:16],
             "reset": 0
         }]
     }
@@ -261,22 +289,23 @@ def extend_client(server_id, email, client_id, additional_gb, new_expiry_time_ms
         "settings": json.dumps(settings, ensure_ascii=False)
     }
 
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
-
     try:
-        response = session.post(
-            f"{srv['url']}/panel/api/inbounds/updateClient/{client_id}",
-            headers=headers, json=payload, timeout=20
-        )
-        if response.status_code == 401:
-            if login_to_xui(server_id, force=True):
-                response = session.post(
-                    f"{srv['url']}/panel/api/inbounds/updateClient/{client_id}",
-                    headers=headers, json=payload, timeout=20
-                )
-
-        response.raise_for_status()
-        data = response.json()
+        path = f"inbounds/updateClient/{quote(client_id, safe='')}"
+        if _server_sessions[server_id]["clients_api"]:
+            key = quote(email, safe="")
+            result = _request(server_id, "get", f"clients/get/{key}")
+            record = result.get("obj") or {}
+            client = record.get("client") or {}
+            if (not result.get("success") or client.get("uuid") != client_id
+                    or int(srv["inbound_id"]) not in record.get("inboundIds", [])):
+                return False, "Client does not match the configured inbound"
+            path = f"clients/update/{key}"
+            payload = dict(client, id=client_id, enable=True, expiryTime=expiry_time_ms,
+                           totalGB=int(client["totalGB"] + additional_gb * 1024 ** 3))
+            payload.pop("uuid")
+            # The database record stores WireGuard allowedIPs as a string.
+            payload.pop("allowedIPs", None)
+        data = _request(server_id, "post", path, json=payload)
         if not data.get("success"):
             return False, f"Error updating client: {data.get('msg', 'Unknown error')}"
 
@@ -291,24 +320,23 @@ def get_all_clients(server_id):
     if not ensure_authenticated(server_id):
         return None
 
-    session, srv = _get_session(server_id)
-    if not session or not srv:
-        return None
+    srv = _server_sessions[server_id]["config"]
 
     try:
-        response = session.get(f"{srv['url']}/panel/api/inbounds/list")
+        if _server_sessions[server_id]["clients_api"]:
+            clients = list(_v3_clients(server_id, srv))
+            for client in clients:
+                client.update(inboundId=srv["inbound_id"], server_id=server_id,
+                              server_name=srv.get("name", server_id))
+                traffic = client.pop("traffic", None)
+                status = (_status(server_id, client["email"], traffic) if traffic
+                          else get_client_status(server_id, client["email"]))
+                if status:
+                    status.pop("subId", None)
+                    client.update(status)
+            return clients
 
-        if response.status_code == 401:
-            if login_to_xui(server_id, force=True):
-                response = session.get(f"{srv['url']}/panel/api/inbounds/list")
-            else:
-                return None
-
-        if not response.ok:
-            logger.error(f"Failed to get inbounds list from '{server_id}': {response.status_code}")
-            return None
-
-        data = response.json()
+        data = _request(server_id, "get", "inbounds/list")
         if not data.get("success"):
             logger.error(f"API error on '{server_id}': {data.get('msg', 'Unknown error')}")
             return None
@@ -363,26 +391,23 @@ def delete_client(server_id, client_id):
     if not ensure_authenticated(server_id):
         return False, f"Failed to login to server '{server_id}'"
 
-    session, srv = _get_session(server_id)
-    if not session or not srv:
-        return False, "Server not found"
+    srv = _server_sessions[server_id]["config"]
 
     try:
-        response = session.post(
-            f"{srv['url']}/panel/api/inbounds/{srv['inbound_id']}/delClient/{client_id}"
-        )
-        if response.status_code == 401:
-            if login_to_xui(server_id, force=True):
-                response = session.post(
-                    f"{srv['url']}/panel/api/inbounds/{srv['inbound_id']}/delClient/{client_id}"
-                )
+        if _server_sessions[server_id]["clients_api"]:
+            matches = [c for c in _v3_clients(server_id, srv) if c["id"] == client_id]
+            if len(matches) != 1:
+                return False, "No unique client on configured inbound"
+            client = matches[0]
+            key = quote(client["email"], safe="")
+            if len(client["inboundIds"]) > 1:
+                data = _request(server_id, "post", f"clients/{key}/detach",
+                                json={"inboundIds": [int(srv["inbound_id"])]})
             else:
-                return False, "Authentication failed"
-
-        if not response.ok:
-            return False, f"API request failed: {response.status_code}"
-
-        data = response.json()
+                data = _request(server_id, "post", f"clients/del/{key}")
+        else:
+            data = _request(server_id, "post",
+                            f"inbounds/{srv['inbound_id']}/delClient/{quote(client_id, safe='')}")
         if not data.get("success"):
             return False, f"API error: {data.get('msg', 'Unknown error')}"
 
@@ -395,22 +420,24 @@ def delete_client(server_id, client_id):
 # ============================================================
 # BACKWARD COMPATIBILITY WRAPPERS (single default server)
 # ============================================================
-def _default_server_id():
-    """Return the first active server ID."""
-    servers = get_active_servers()
-    return servers[0][0] if servers else None
+def default_server_id():
+    """Use the first active automated panel for web orders and legacy rows."""
+    for server_id, _ in get_active_servers():
+        if _get_server_config(server_id):
+            return server_id
+    return None
 
 
 def _legacy_get_client_status(email):
-    sid = _default_server_id()
+    sid = default_server_id()
     return get_client_status(sid, email) if sid else None
 
 def _legacy_create_client(email, total_gb, expiry_time_ms):
-    sid = _default_server_id()
+    sid = default_server_id()
     return create_client(sid, email, total_gb, expiry_time_ms) if sid else (None, "No server configured")
 
 def _legacy_extend_client(email, client_id, additional_gb, new_expiry_time_ms=None):
-    sid = _default_server_id()
+    sid = default_server_id()
     return extend_client(sid, email, client_id, additional_gb, new_expiry_time_ms) if sid else (False, "No server configured")
 
 def _legacy_get_all_clients():
