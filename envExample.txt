@@ -1,4 +1,7 @@
 BOT_TOKEN=TELBOT_TOKEN
+# Optional Telegram-only proxy, e.g. socks5://127.0.0.1:1080 or http://127.0.0.1:8080
+# For a proxy on the Linux host's loopback, see docs/telegram-proxy.md.
+TELEGRAM_PROXY_URL=
 ADMIN_IDS=TELEGRAM_USERID,TELEGRAM_USERID
 
 

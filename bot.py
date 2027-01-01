@@ -32,7 +32,7 @@ from client_management import (
     handle_assign_client_message,
     pick_assign_user,
 )
-from config import BOT_TOKEN, ADMIN_IDS, BOT_ID, DB_FILE, MINI_APP_URL, ALLOW_BUY, get_payment_msg
+from config import BOT_TOKEN, TELEGRAM_PROXY_URL, ADMIN_IDS, BOT_ID, DB_FILE, MINI_APP_URL, ALLOW_BUY, get_payment_msg
 from database import (
     init_db, get_or_create_user, get_user_configs, save_new_config,
     update_config_active_status, get_client_id_by_email,
@@ -69,6 +69,8 @@ from plan_expiry import parse_plan_expiry, plan_expiry_label, plan_expiry_ms
 # Configure logging
 logging.basicConfig(level=logging.INFO,
                     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
+# HTTPX request URLs can contain the Telegram bot token.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 def _resolve_server_id(context, user_id):
@@ -3199,16 +3201,17 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     """Log uncaught bot errors with update context."""
     logger.exception("Unhandled bot error", exc_info=context.error)
 
+def build_application():
+    builder = ApplicationBuilder().token(BOT_TOKEN).post_init(configure_bot)
+    if TELEGRAM_PROXY_URL:
+        builder.proxy(TELEGRAM_PROXY_URL).get_updates_proxy(TELEGRAM_PROXY_URL)
+    return builder.build()
+
+
 def main():
     """Main function to start the bot"""
     init_db()
-
-    application = (
-        ApplicationBuilder()
-        .token(BOT_TOKEN)
-        .post_init(configure_bot)
-        .build()
-    )
+    application = build_application()
 
     # ---- Command handlers ----
     application.add_handler(CommandHandler("start", start_command))

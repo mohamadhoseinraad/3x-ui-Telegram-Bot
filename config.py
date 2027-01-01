@@ -40,6 +40,15 @@ ADMIN_IDS = [int(x.strip()) for x in _admin_ids.split(",") if x.strip()]
 # Bot configuration
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 BOT_ID = os.getenv("BOT_ID", "")
+TELEGRAM_PROXY_URL = os.getenv("TELEGRAM_PROXY_URL", "").strip()
+if TELEGRAM_PROXY_URL:
+    try:
+        proxy = urlsplit(TELEGRAM_PROXY_URL)
+        if (proxy.scheme not in {"http", "https", "socks5"} or not proxy.hostname
+                or not proxy.port or proxy.path not in ("", "/") or proxy.query or proxy.fragment):
+            raise ValueError
+    except ValueError:
+        raise ValueError("TELEGRAM_PROXY_URL requires an HTTP, HTTPS or SOCKS5 URL with a port") from None
 MINI_APP_URL = os.getenv("MINI_APP_URL", "").strip()
 if MINI_APP_URL:
     mini_app_url = urlsplit(MINI_APP_URL)

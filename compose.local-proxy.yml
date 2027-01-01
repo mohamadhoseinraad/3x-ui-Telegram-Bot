@@ -1,0 +1,4 @@
+# Linux only. Let the polling bot reach a proxy listening on host loopback.
+services:
+  bot:
+    network_mode: host

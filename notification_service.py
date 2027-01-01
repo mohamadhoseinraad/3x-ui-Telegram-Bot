@@ -8,10 +8,10 @@ from datetime import datetime
 import threading
 import schedule
 
-from telegram.ext import ApplicationBuilder
+from telegram.request import HTTPXRequest
 from telegram import Bot, InlineKeyboardMarkup
 
-from config import BOT_TOKEN
+from config import BOT_TOKEN, TELEGRAM_PROXY_URL
 from database import get_all_configs_with_users, update_notification_sent
 from xui_api import get_client_status, ensure_authenticated
 from menus import get_back_to_main_button
@@ -104,14 +104,20 @@ async def check_and_notify_expiring_configs(bot):
             if success:
                 update_notification_sent(config_id)
 
+def build_notification_bot():
+    if TELEGRAM_PROXY_URL:
+        return Bot(token=BOT_TOKEN, request=HTTPXRequest(proxy=TELEGRAM_PROXY_URL))
+    return Bot(token=BOT_TOKEN)
+
+
 def run_scheduler():
-    """Run the scheduler in a background thread"""
-    bot = Bot(token=BOT_TOKEN)
+    """Reuse the notification client's event loop across scheduled checks."""
+    import asyncio
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    bot = build_notification_bot()
 
     def job():
-        import asyncio
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
         loop.run_until_complete(check_and_notify_expiring_configs(bot))
 
     # Schedule the job

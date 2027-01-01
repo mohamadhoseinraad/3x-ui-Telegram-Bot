@@ -1,4 +1,4 @@
 Flask>=3.0.0
 requests>=2.31.0
-python-telegram-bot>=22.7
+python-telegram-bot[socks]>=22.7
 requests
