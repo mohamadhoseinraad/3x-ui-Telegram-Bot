@@ -42,6 +42,7 @@ async def check_and_notify_expiring_configs(bot):
 
     configs = get_all_configs_with_users()
 
+    unavailable = set()
     for config in configs:
         config_id = config['config_id']
         user_id = config['user_id']
@@ -50,7 +51,7 @@ async def check_and_notify_expiring_configs(bot):
         last_notified = config['last_notified']
 
         if not server_id:
-            logger.warning(f"Config {email} has no server_id, skipping")
+            logger.warning("Config %s has no server_id, skipping", config_id)
             continue
 
         # Ignore manual servers
@@ -64,14 +65,16 @@ async def check_and_notify_expiring_configs(bot):
             continue
 
         # Get status from the correct server
-        from xui_api import get_client_status, ensure_authenticated
+        if server_id in unavailable:
+            continue
         if not ensure_authenticated(server_id):
-            logger.warning(f"Could not authenticate to server {server_id}")
+            unavailable.add(server_id)
+            logger.warning("Skipping unavailable server for this notification scan")
             continue
 
         status = get_client_status(server_id, email)
         if not status:
-            logger.warning(f"Could not retrieve status for config {email} on {server_id}")
+            logger.warning("Could not retrieve status for config %s", config_id)
             continue
 
         notification_needed = False
@@ -118,7 +121,13 @@ def run_scheduler():
     bot = build_notification_bot()
 
     def job():
-        loop.run_until_complete(check_and_notify_expiring_configs(bot))
+        try:
+            loop.run_until_complete(check_and_notify_expiring_configs(bot))
+        except Exception as exc:
+            logger.warning("Notification scan failed (%s)", type(exc).__name__)
+
+    # Panel timeouts must never hold up Telegram polling.
+    job()
 
     # Schedule the job
     schedule.every(CHECK_INTERVAL_HOURS).hours.do(job)
@@ -129,12 +138,6 @@ def run_scheduler():
 
 def start_notification_service(app):
     """Start the notification service in a background thread"""
-    # Run once at startup
-    import asyncio
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    loop.run_until_complete(check_and_notify_expiring_configs(app.bot))
-
     # Start scheduler thread
     thread = threading.Thread(target=run_scheduler, daemon=True)
     thread.start()

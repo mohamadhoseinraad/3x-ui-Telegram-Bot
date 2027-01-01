@@ -180,3 +180,25 @@ class AtlasTests(unittest.IsolatedAsyncioTestCase):
         await bot.check_atlas_payment(pid, self.context, 42)
         self.assertEqual(db.get_wallet_balance(42), 0)
         self.assertEqual(db.get_atlas_order(pid)["status"], "atlas_review")
+
+
+class AtlasProxyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_all_gateway_operations_use_the_selected_route(self):
+        proxy = "socks5://127.0.0.1:1080"
+        self.enterContext(patch.object(config, "ATLASPAY_API_KEY", "synthetic"))
+        self.enterContext(patch.object(config, "TELEGRAM_PROXY_URL", proxy))
+        for enabled in (True, False):
+            with patch.object(config, "ATLASPAY_USE_PROXY", enabled), patch.object(
+                    atlaspay.httpx, "AsyncClient") as client:
+                transport = client.return_value.__aenter__.return_value
+                response = Mock()
+                response.json.return_value = {"success": True}
+                transport.request = AsyncMock(return_value=response)
+                for method, path in [("POST", ""), ("GET", "/51"), ("POST", "/51/verify")]:
+                    await atlaspay.request(method, path)
+                    client.assert_called_with(timeout=12, trust_env=False, proxy=proxy if enabled else None)
+
+    def test_missing_proxy_blocks_configuration(self):
+        with patch.dict("os.environ", ATLASPAY_USE_PROXY="true"), patch.object(config, "TELEGRAM_PROXY_URL", ""):
+            with self.assertRaisesRegex(ValueError, "requires TELEGRAM_PROXY_URL"):
+                config._use_telegram_proxy("ATLASPAY_USE_PROXY")

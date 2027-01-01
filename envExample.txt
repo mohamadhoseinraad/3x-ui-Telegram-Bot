@@ -1,6 +1,8 @@
 BOT_TOKEN=TELBOT_TOKEN
 # Optional Atlas Pay merchant key. Leave blank to disable.
 ATLASPAY_API_KEY=
+# Reuse TELEGRAM_PROXY_URL for Atlas Pay checkout, polling and verification.
+ATLASPAY_USE_PROXY=false
 # Optional Telegram proxy, e.g. socks5://127.0.0.1:1080 or http://127.0.0.1:8080
 # For a proxy on the Linux host's loopback, see docs/telegram-proxy.md.
 TELEGRAM_PROXY_URL=

@@ -95,7 +95,9 @@ Set `ATLASPAY_API_KEY` in the deployment's private `.env` and recreate the bot
 with an image containing the updated requirements. An empty key hides the new
 payment option and stops status checks. Keep the key configured while orders
 are outstanding. The bot contacts `https://api.atlaspay.space/api/v1` directly
-over HTTPS. No incoming webhook or new public port is needed.
+over HTTPS by default. Set `ATLASPAY_USE_PROXY=true` to use `TELEGRAM_PROXY_URL`
+for checkout, polling and verification independently of `XUI_USE_PROXY`. The bot
+requires a configured proxy in that mode and never retries directly. No incoming webhook or new public port is needed.
 
 - On a purchase or extension, select **پرداخت با اطلس‌پی**. For top-ups choose
   **کیف پول → شارژ با اطلس‌پی**. The default accepted range is 50,000 to

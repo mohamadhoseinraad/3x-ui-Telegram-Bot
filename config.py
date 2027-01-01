@@ -50,12 +50,21 @@ if TELEGRAM_PROXY_URL:
             raise ValueError
     except ValueError:
         raise ValueError("TELEGRAM_PROXY_URL requires an HTTP, HTTPS or SOCKS5 URL with a port") from None
-XUI_USE_PROXY = os.getenv("XUI_USE_PROXY", "false").strip().lower()
-if XUI_USE_PROXY not in {"true", "false", "1", "0", "yes", "no", "on", "off"}:
-    raise ValueError("Set XUI_USE_PROXY to true or false")
-XUI_USE_PROXY = XUI_USE_PROXY in {"true", "1", "yes", "on"}
-if XUI_USE_PROXY and not TELEGRAM_PROXY_URL:
-    raise ValueError("XUI_USE_PROXY requires TELEGRAM_PROXY_URL")
+
+
+def _use_telegram_proxy(setting):
+    value = os.getenv(setting, "false").strip().lower()
+    if value in {"false", "0", "no", "off"}:
+        return False
+    if value not in {"true", "1", "yes", "on"}:
+        raise ValueError(f"Set {setting} to true or false")
+    if not TELEGRAM_PROXY_URL:
+        raise ValueError(f"{setting} requires TELEGRAM_PROXY_URL")
+    return True
+
+
+ATLASPAY_USE_PROXY = _use_telegram_proxy("ATLASPAY_USE_PROXY")
+XUI_USE_PROXY = _use_telegram_proxy("XUI_USE_PROXY")
 XUI_PROXY_SERVER_IDS = {
     sid.strip() for sid in os.getenv("XUI_PROXY_SERVER_IDS", "").split(",") if sid.strip()
 }

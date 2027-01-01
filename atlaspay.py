@@ -22,7 +22,8 @@ def eligible(amount):
 async def request(method, path="", **kwargs):
     if not config.ATLASPAY_API_KEY:
         raise ValueError("Atlas Pay disabled")
-    async with httpx.AsyncClient(timeout=12, trust_env=False) as client:
+    proxy = config.TELEGRAM_PROXY_URL if config.ATLASPAY_USE_PROXY else None
+    async with httpx.AsyncClient(timeout=12, trust_env=False, proxy=proxy) as client:
         response = await client.request(method, BASE + path,
                                         headers={"X-API-Key": config.ATLASPAY_API_KEY}, **kwargs)
         response.raise_for_status()
