@@ -187,6 +187,7 @@ class AtlasProxyTests(unittest.IsolatedAsyncioTestCase):
         proxy = "socks5://127.0.0.1:1080"
         self.enterContext(patch.object(config, "ATLASPAY_API_KEY", "synthetic"))
         self.enterContext(patch.object(config, "TELEGRAM_PROXY_URL", proxy))
+        self.enterContext(patch.object(db, "atlas_settings", return_value={}))
         for enabled in (True, False):
             with patch.object(config, "ATLASPAY_USE_PROXY", enabled), patch.object(
                     atlaspay.httpx, "AsyncClient") as client:
@@ -194,7 +195,7 @@ class AtlasProxyTests(unittest.IsolatedAsyncioTestCase):
                 response = Mock()
                 response.json.return_value = {"success": True}
                 transport.request = AsyncMock(return_value=response)
-                for method, path in [("POST", ""), ("GET", "/51"), ("POST", "/51/verify")]:
+                for method, path in [("POST", "/orders"), ("GET", "/orders/51"), ("POST", "/orders/51/verify"), ("GET", "/account")]:
                     await atlaspay.request(method, path)
                     client.assert_called_with(timeout=12, trust_env=False, proxy=proxy if enabled else None)
 

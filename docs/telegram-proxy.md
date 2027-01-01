@@ -19,7 +19,16 @@ XUI_PROXY_SERVER_IDS=remote1,remote2
 ```
 
 This applies to login, client operations and traffic checks across the bot, web
-panel and Mini App. SOCKS5 resolves names through the proxy. Use HTTPS for
+panel and Mini App. Under `/admin` → **مدیریت سرورها**, select a server and enable SOCKS5 routing
+to see its DNS control. Choose **تغییر به DNS محلی** to resolve on the bot host
+or **تغییر به DNS پروکسی** to resolve through the proxy. **بازنشانی DNS** restores
+the environment setting. Test login with **تست اتصال پنل**. These changes persist
+in SQLite and apply on the next request without restarting the container.
+
+SOCKS5 resolves names through the proxy by default. If the proxy cannot
+resolve a panel correctly, set e.g. `XUI_LOCAL_DNS_SERVER_IDS=default,remote2`
+and recreate the bot. Only these panel names are resolved by the local DNS
+resolver. Connections still pass through SOCKS5 with HTTPS verification enabled. Use HTTPS for
 remote panel URLs. A missing proxy URL prevents startup when enabled, and
 failed proxy requests do not fall back to direct connections.
 

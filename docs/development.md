@@ -117,3 +117,17 @@ requires a configured proxy in that mode and never retries directly. No incoming
   provider order ID, received amount and the local payment ID with the panel's
   actual client and quota before taking action. A partial payment or interrupted
   panel write never triggers automatic redelivery. The bot does not issue refunds.
+
+### Telegram admin routing
+
+Open `/admin` → **تنظیمات اطلس‌پی** to enable or disable new Atlas Pay
+checkouts and switch the gateway between direct and proxy access. **تست اتصال اطلس‌پی**
+checks the account endpoint without creating a transaction or displaying account data. Disabling
+new checkouts keeps verification running for outstanding invoices while the
+key is configured. Under **مدیریت سرورها**, select an automatic server to
+change its panel route or test a fresh login. Testing does not activate a server.
+
+Overrides persist in SQLite. **بازگشت به تنظیمات محیط** restores the route from
+`ATLASPAY_USE_PROXY` or the server's `XUI_USE_PROXY` and `XUI_PROXY_SERVER_IDS`
+defaults. A proxy route requires `TELEGRAM_PROXY_URL` in each affected process.
+The server's activation status is independent of its route.

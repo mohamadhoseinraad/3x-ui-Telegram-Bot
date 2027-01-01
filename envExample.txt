@@ -10,6 +10,8 @@ TELEGRAM_PROXY_URL=
 XUI_USE_PROXY=false
 # Optional comma-separated server IDs. Empty selects all when enabled.
 XUI_PROXY_SERVER_IDS=
+# Optional server IDs to resolve locally while still using SOCKS5 for panel connections.
+XUI_LOCAL_DNS_SERVER_IDS=
 ADMIN_IDS=TELEGRAM_USERID,TELEGRAM_USERID
 
 

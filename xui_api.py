@@ -25,6 +25,19 @@ class ClientCreationUncertain(RuntimeError):
     """The panel may have applied a create request without confirming it."""
 
 
+def uses_proxy(srv, server_id):
+    if srv.get("use_proxy") is not None:
+        return bool(srv["use_proxy"])
+    selected = config.XUI_PROXY_SERVER_IDS
+    return config.XUI_USE_PROXY and (not selected or str(server_id) in selected)
+
+
+def uses_local_dns(srv, server_id):
+    if srv.get("local_dns") is not None:
+        return bool(srv["local_dns"])
+    return str(server_id) in config.XUI_LOCAL_DNS_SERVER_IDS
+
+
 def _get_server_config(server_id):
     """Fetch server config from DB."""
     srv = get_server(server_id)
@@ -32,6 +45,9 @@ def _get_server_config(server_id):
         logger.error(f"Server not found: {server_id}")
         return None
     if srv.get("type") == "manual":
+        return None
+    if uses_proxy(srv, server_id) and not config.TELEGRAM_PROXY_URL:
+        logger.warning("No proxy configured for proxied panel")
         return None
     srv["url"] = srv["url"].rstrip("/")
     return srv
@@ -57,11 +73,10 @@ def _get_session(server_id, force_refresh=False):
             'config': srv,
         }
         state['session'].trust_env = False
-        selected = config.XUI_PROXY_SERVER_IDS
-        if config.XUI_USE_PROXY and (not selected or str(server_id) in selected):
+        if uses_proxy(srv, server_id):
             # Requests uses socks5h for DNS resolution through the proxy.
             proxy = config.TELEGRAM_PROXY_URL
-            if proxy.lower().startswith("socks5://"):
+            if proxy.lower().startswith("socks5://") and not uses_local_dns(srv, server_id):
                 proxy = "socks5h://" + proxy[len("socks5://"):]
             state['session'].proxies.update({"http": proxy, "https": proxy})
         state['session'].headers.update({'Accept': 'application/json', 'X-Requested-With': 'XMLHttpRequest'})

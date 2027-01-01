@@ -10,19 +10,31 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 import config
 import database as db
 
-BASE = "https://api.atlaspay.space/api/v1/orders"
+BASE = "https://api.atlaspay.space/api/v1"
 MIN_AMOUNT = 50_000
 MAX_AMOUNT = 2_000_000
 
 
+def enabled():
+    return bool(config.ATLASPAY_API_KEY) and db.atlas_settings().get("atlas_enabled", True)
+
+
+def use_proxy():
+    return db.atlas_settings().get("atlas_proxy", config.ATLASPAY_USE_PROXY)
+
+
 def eligible(amount):
-    return bool(config.ATLASPAY_API_KEY) and MIN_AMOUNT <= amount <= MAX_AMOUNT and int(amount) == amount
+    return MIN_AMOUNT <= amount <= MAX_AMOUNT and int(amount) == amount and enabled()
 
 
-async def request(method, path="", **kwargs):
+async def request(method, path="/orders", **kwargs):
     if not config.ATLASPAY_API_KEY:
         raise ValueError("Atlas Pay disabled")
-    proxy = config.TELEGRAM_PROXY_URL if config.ATLASPAY_USE_PROXY else None
+    proxy = None
+    if use_proxy():
+        if not config.TELEGRAM_PROXY_URL:
+            raise ValueError("Atlas Pay proxy is unavailable")
+        proxy = config.TELEGRAM_PROXY_URL
     async with httpx.AsyncClient(timeout=12, trust_env=False, proxy=proxy) as client:
         response = await client.request(method, BASE + path,
                                         headers={"X-API-Key": config.ATLASPAY_API_KEY}, **kwargs)
@@ -79,7 +91,7 @@ def validate(data, row):
 
 async def verify(row, interactive):
     """Return a local state and received amount. Expired payments remain checkable."""
-    path = f"/{row['order_id']}"
+    path = f"/orders/{row['order_id']}"
     observations = []
     if not interactive:
         data = await request("GET", path)

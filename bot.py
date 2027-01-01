@@ -65,7 +65,7 @@ from menus import (
     get_admin_cards_keyboard, get_admin_card_actions_keyboard
 )
 from xui_api import (ClientCreationUncertain, get_client_status, create_client, extend_client,
-    get_all_clients_multi_server, _legacy_delete_client)
+    get_all_clients_multi_server, _legacy_delete_client, login_to_xui, uses_proxy, uses_local_dns)
 from notification_service import start_notification_service
 from service_links import generate_sub_link, generate_vless_link
 from plan_expiry import parse_plan_expiry, plan_expiry_label, plan_expiry_ms
@@ -578,7 +578,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop('selected_server_id', None)
         context.user_data['server_flow'] = 'gift'
         await handle_buy_service_gift(query, user_id, context)
-    elif data == "atlas_topup" and config.ATLASPAY_API_KEY:
+    elif data == "atlas_topup" and atlaspay.enabled():
         _clear_payment_context(context)
         context.user_data["awaiting_atlas_amount"] = True
         await query.edit_message_text(
@@ -1319,6 +1319,54 @@ async def handle_admin_extend_all(query, context, data):
         await query.edit_message_text(f"✅ زمان {c} کلاینت با موفقیت افزایش یافت.", reply_markup=key)
 
 
+async def admin_atlas_settings(query, data):
+    actions = {
+        "admin_atlas_on": ("atlas_enabled", True),
+        "admin_atlas_off": ("atlas_enabled", False),
+        "admin_atlas_proxy": ("atlas_proxy", True),
+        "admin_atlas_direct": ("atlas_proxy", False),
+        "admin_atlas_env": ("atlas_proxy", None),
+    }
+    notice = ""
+    if data == "admin_atlas_test" and config.ATLASPAY_API_KEY:
+        await query.edit_message_text("در حال بررسی اتصال به اطلس‌پی…")
+        try:
+            await atlaspay.request("GET", "/account")
+            notice = "✅ اتصال به حساب اطلس‌پی موفق بود."
+        except Exception as exc:
+            logger.warning("Atlas Pay connection test failed (%s)", type(exc).__name__)
+            notice = "❌ اتصال به حساب اطلس‌پی ناموفق بود."
+    elif data in actions:
+        key, value = actions[data]
+        if key == "atlas_enabled" and value and not config.ATLASPAY_API_KEY:
+            notice = "کلید ATLASPAY_API_KEY تنظیم نشده است."
+        elif key == "atlas_proxy" and value and not config.TELEGRAM_PROXY_URL:
+            notice = "آدرس TELEGRAM_PROXY_URL تنظیم نشده است."
+        else:
+            db.set_atlas_setting(key, value)
+    active = atlaspay.enabled()
+    proxy = atlaspay.use_proxy()
+    rows = [[InlineKeyboardButton("غیرفعال کردن اطلس‌پی" if active else "فعال کردن اطلس‌پی",
+                                  callback_data="admin_atlas_off" if active else "admin_atlas_on")],
+            [InlineKeyboardButton("اتصال مستقیم" if proxy else "استفاده از پروکسی",
+                                  callback_data="admin_atlas_direct" if proxy else "admin_atlas_proxy")]]
+    if config.ATLASPAY_API_KEY:
+        rows.append([InlineKeyboardButton("🔎 تست اتصال اطلس‌پی", callback_data="admin_atlas_test")])
+    if "atlas_proxy" in db.atlas_settings():
+        rows.append([InlineKeyboardButton("بازگشت به تنظیمات محیط", callback_data="admin_atlas_env")])
+    rows.append([InlineKeyboardButton("🔙 بازگشت", callback_data="admin_menu")])
+    text = ("💳 تنظیمات اطلس‌پی\n"
+            f"پرداخت جدید: {'✅ فعال' if active else '❌ غیرفعال'}\n"
+            f"اتصال: {'پروکسی' if proxy else 'مستقیم'}\n"
+            "با غیرفعال کردن، بررسی سفارش‌های قبلی ادامه دارد.")
+    if not config.ATLASPAY_API_KEY:
+        rows.pop(0)
+        text = "کلید ATLASPAY_API_KEY تنظیم نشده است.\n" + text
+    if notice and notice not in text:
+        text += "\n" + notice
+    await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(rows))
+
+
 async def handle_admin_callback(query, data, user_id, context: ContextTypes.DEFAULT_TYPE):
     """Handle admin panel callbacks"""
     if user_id not in ADMIN_IDS:
@@ -1327,7 +1375,9 @@ async def handle_admin_callback(query, data, user_id, context: ContextTypes.DEFA
 
     context.user_data.pop('plan_form', None)
     context.user_data.pop('awaiting_manual_config', None)
-    if data == "admin_pending":
+    if data == "admin_atlas" or data.startswith("admin_atlas_"):
+        await admin_atlas_settings(query, data)
+    elif data == "admin_pending":
         await show_pending_approvals(query)
     elif query.data.startswith("admin_users") or query.data.startswith("show_all_users"):
         await show_all_users(query)
@@ -1645,6 +1695,33 @@ async def handle_admin_server_callback(query, data, user_id, context):
     if data == "admin_servers":
         await show_admin_servers(query)
 
+    elif data.startswith(("admin_server_route_", "admin_server_dns_", "admin_server_test_")):
+        action, _, ref = data.removeprefix("admin_server_").partition("_")
+        if action != "test":
+            choice, _, ref = ref.partition("_")
+            if choice not in ("0", "1", "env"):
+                return
+        srv = next((s for s in get_all_servers(include_inactive=True) if str(s["server_ref"]) == ref), None)
+        if not srv or srv.get("type") == "manual":
+            await show_admin_servers(query)
+            return
+        server_id = srv["server_id"]
+        notice = ""
+        if action == "test":
+            await query.edit_message_text("در حال بررسی اتصال به پنل…")
+            ok = await asyncio.to_thread(login_to_xui, server_id, force=True)
+            notice = "✅ ورود به پنل موفق بود." if ok else "❌ اتصال یا ورود به پنل ناموفق بود."
+        elif action == "dns":
+            if uses_proxy(srv, server_id) and config.TELEGRAM_PROXY_URL.lower().startswith("socks5://"):
+                db.set_server_local_dns(server_id, None if choice == "env" else choice == "1")
+            else:
+                notice = "انتخاب DNS فقط برای اتصال با پروکسی SOCKS5 امکان‌پذیر است."
+        elif choice == "1" and not config.TELEGRAM_PROXY_URL:
+            notice = "آدرس TELEGRAM_PROXY_URL تنظیم نشده است."
+        else:
+            db.set_server_proxy(server_id, None if choice == "env" else choice == "1")
+        await show_admin_server_detail(query, server_id, notice)
+
     elif data.startswith("admin_server_plans_"):
         server = get_server(data.removeprefix("admin_server_plans_"))
         if server:
@@ -1798,7 +1875,7 @@ async def show_admin_servers(query):
     )
 
 
-async def show_admin_server_detail(query, server_id):
+async def show_admin_server_detail(query, server_id, notice=""):
     """Show details of a single server."""
     srv = get_server(server_id)
     if not srv:
@@ -1823,9 +1900,19 @@ async def show_admin_server_detail(query, server_id):
         f"📁 Sub Path: {srv.get('sub_path', '—')}\n"
         f"📊 وضعیت: {status_icon}\n"
     )
+    proxy = local_dns = None
+    if srv.get("type") != "manual":
+        proxy = uses_proxy(srv, server_id)
+        message += f"اتصال پنل: {'پروکسی' if proxy else 'مستقیم'}\n"
+        if proxy and config.TELEGRAM_PROXY_URL.lower().startswith("socks5://"):
+            local_dns = uses_local_dns(srv, server_id)
+            message += f"🌐 DNS: {'محلی' if local_dns else 'پروکسی'}\n"
     await query.edit_message_text(
-        message,
-        reply_markup=get_admin_server_actions_keyboard(server_id)
+        message + notice,
+        reply_markup=get_admin_server_actions_keyboard(
+            server_id, proxy, srv.get("use_proxy") is not None, srv["server_ref"],
+            local_dns=local_dns, custom_dns=srv.get("local_dns") is not None,
+        )
     )
 
 

@@ -128,6 +128,11 @@ def init_db():
     # Migration for existing servers
     cursor.execute("PRAGMA table_info(servers)")
     server_columns = [column_info[1] for column_info in cursor.fetchall()]
+    if 'use_proxy' not in server_columns:
+        # NULL inherits XUI_USE_PROXY and XUI_PROXY_SERVER_IDS.
+        cursor.execute("ALTER TABLE servers ADD COLUMN use_proxy INTEGER")
+    if 'local_dns' not in server_columns:
+        cursor.execute("ALTER TABLE servers ADD COLUMN local_dns INTEGER")
     if 'type' not in server_columns:
         logger.info("Adding type column to servers table")
         cursor.execute("ALTER TABLE servers ADD COLUMN type TEXT DEFAULT 'xui'")
@@ -512,6 +517,37 @@ def get_web_account(username):
     account = cursor.fetchone()
     conn.close()
     return account
+
+
+def atlas_settings():
+    with closing(sqlite3.connect(DB_FILE)) as conn:
+        return {key: value == '1' for key, value in conn.execute(
+            "SELECT setting_key, setting_value FROM app_settings WHERE setting_key IN ('atlas_enabled', 'atlas_proxy')"
+        )}
+
+
+def set_atlas_setting(key, enabled):
+    if key not in ('atlas_enabled', 'atlas_proxy'):
+        raise ValueError("Unknown Atlas Pay setting")
+    with closing(sqlite3.connect(DB_FILE)) as conn, conn:
+        if enabled is None:
+            conn.execute("DELETE FROM app_settings WHERE setting_key=?", (key,))
+        else:
+            conn.execute("INSERT OR REPLACE INTO app_settings(setting_key, setting_value) VALUES (?, ?)",
+                         (key, str(int(enabled))))
+
+
+def set_server_proxy(server_id, enabled):
+    with closing(sqlite3.connect(DB_FILE)) as conn, conn:
+        conn.execute("UPDATE servers SET use_proxy=? WHERE server_id=? AND type != 'manual'",
+                     (enabled, server_id))
+
+
+def set_server_local_dns(server_id, enabled):
+    """None restores the environment default for this server."""
+    with closing(sqlite3.connect(DB_FILE)) as conn, conn:
+        conn.execute("UPDATE servers SET local_dns=? WHERE server_id=? AND type != 'manual'",
+                     (enabled, server_id))
 
 
 def get_app_settings():

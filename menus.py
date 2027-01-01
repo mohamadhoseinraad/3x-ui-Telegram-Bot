@@ -2,7 +2,6 @@
 Menu structures and keyboard layouts for the Telegram bot
 """
 import math
-import config
 import atlaspay
 import time
 
@@ -119,7 +118,7 @@ def get_support_keyboard():
 
 def get_wallet_keyboard():
     rows = []
-    if config.ATLASPAY_API_KEY:
+    if atlaspay.enabled():
         rows.append([InlineKeyboardButton("💳 شارژ با اطلس‌پی", callback_data="atlas_topup")])
     return InlineKeyboardMarkup(rows + [
         [InlineKeyboardButton("➕ شارژ کیف پول", callback_data="wallet_topup")],
@@ -183,6 +182,7 @@ def get_admin_menu_keyboard():
         [InlineKeyboardButton("👥 مشاهده کاربران", callback_data="admin_users")],
         [InlineKeyboardButton("💰 شارژ کیف پول کاربر", callback_data="admin_charge_wallet"),
          InlineKeyboardButton("➕ ایجاد کانفیگ کاربر", callback_data="admin_assign_config")],
+        [InlineKeyboardButton("💳 تنظیمات اطلس‌پی", callback_data="admin_atlas")],
         [InlineKeyboardButton("💳 مدیریت شماره کارت‌ها", callback_data="admin_cards")],
         [InlineKeyboardButton("🎫 تیکت‌های پشتیبانی", callback_data="admin_tickets")],
         [InlineKeyboardButton("✉️ پیام به یک کاربر", callback_data="admin_msg_user")],
@@ -277,9 +277,22 @@ def get_admin_servers_keyboard(servers):
     return InlineKeyboardMarkup(keyboard)
 
 
-def get_admin_server_actions_keyboard(server_id):
+def get_admin_server_actions_keyboard(server_id, proxy_enabled=None, custom_route=False, server_ref=None,
+                                      *, local_dns=None, custom_dns=False):
     """Actions for a single server in admin view."""
-    return InlineKeyboardMarkup([
+    rows = []
+    if proxy_enabled is not None:
+        action = "اتصال مستقیم" if proxy_enabled else "استفاده از پروکسی"
+        rows.append([InlineKeyboardButton(action, callback_data=f"admin_server_route_{int(not proxy_enabled)}_{server_ref}")])
+        if custom_route:
+            rows.append([InlineKeyboardButton("بازنشانی مسیر اتصال", callback_data=f"admin_server_route_env_{server_ref}")])
+        if local_dns is not None:
+            label = "تغییر به DNS پروکسی" if local_dns else "تغییر به DNS محلی"
+            rows.append([InlineKeyboardButton(label, callback_data=f"admin_server_dns_{int(not local_dns)}_{server_ref}")])
+            if custom_dns:
+                rows.append([InlineKeyboardButton("بازنشانی DNS", callback_data=f"admin_server_dns_env_{server_ref}")])
+        rows.append([InlineKeyboardButton("🔎 تست اتصال پنل", callback_data=f"admin_server_test_{server_ref}")])
+    return InlineKeyboardMarkup(rows + [
         [InlineKeyboardButton("✏️ ویرایش", callback_data=f"admin_server_edit_fields_{server_id}")],
         [InlineKeyboardButton("🛠️ پلن‌های این سرور", callback_data=f"admin_server_plans_{server_id}")],
         [InlineKeyboardButton("🔄 فعال/غیرفعال", callback_data=f"admin_server_toggle_{server_id}")],

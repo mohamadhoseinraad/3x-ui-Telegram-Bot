@@ -65,6 +65,9 @@ def _use_telegram_proxy(setting):
 
 ATLASPAY_USE_PROXY = _use_telegram_proxy("ATLASPAY_USE_PROXY")
 XUI_USE_PROXY = _use_telegram_proxy("XUI_USE_PROXY")
+XUI_LOCAL_DNS_SERVER_IDS = {
+    sid.strip() for sid in os.getenv("XUI_LOCAL_DNS_SERVER_IDS", "").split(",") if sid.strip()
+}
 XUI_PROXY_SERVER_IDS = {
     sid.strip() for sid in os.getenv("XUI_PROXY_SERVER_IDS", "").split(",") if sid.strip()
 }
