@@ -19,6 +19,7 @@ class TelegramPlanTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(db, "DB_FILE", self.db_path))
         self.enterContext(patch.object(bot, "ADMIN_IDS", [1]))
         self.enterContext(patch("config.ALLOW_BUY", True))
+        self.enterContext(patch("config.TELEGRAM_DIRECT_PAY", True))
         self.enterContext(patch("config.ENV_SERVERS", []))
         self.user = SimpleNamespace(id=42, username="tester", full_name="Test User")
         self.query = SimpleNamespace(
@@ -138,6 +139,16 @@ class TelegramPlanTests(unittest.IsolatedAsyncioTestCase):
         await click("pay_wallet")
         self.assertIn("pay_direct", buttons())
         card_id = db.get_active_payment_cards()[0]["card_id"]
+        with patch("config.TELEGRAM_DIRECT_PAY", False):
+            await click("pay_direct")
+            self.assertNotIn("pay_direct", buttons())
+            self.assertNotIn("awaiting_direct_receipt", self.context.user_data)
+            await click("wallet_topup")
+            self.assertNotIn("wallet_topup", buttons())
+            self.assertNotIn("awaiting_wallet_topup_amount", self.context.user_data)
+
+        await bot.handle_plan_selection(self.query, f"offer_{ref}_{plan['plan_id']}", 42, self.context)
+        self.assertIn("pay_direct", buttons())
         db.toggle_payment_card(card_id)
         await click("pay_direct")
         self.assertNotIn("pay_direct", buttons())

@@ -1,4 +1,6 @@
 BOT_TOKEN=TELBOT_TOKEN
+# Set false to disable card payments and card-based wallet top-ups in Telegram.
+TELEGRAM_DIRECT_PAY=true
 # Optional Atlas Pay merchant key. Leave blank to disable.
 ATLASPAY_API_KEY=
 # Reuse TELEGRAM_PROXY_URL for Atlas Pay checkout, polling and verification.

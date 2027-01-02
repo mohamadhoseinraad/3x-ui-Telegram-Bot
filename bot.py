@@ -48,7 +48,7 @@ from database import (
     get_user_referral_state, credit_referral_bonus_if_first_service_purchase,
     get_all_servers, get_server, get_active_servers, save_server, delete_server,
     toggle_server_active, get_server_for_config, get_user_configs_with_server,
-    add_payment_card, get_active_payment_cards, get_all_payment_cards, toggle_payment_card, delete_payment_card
+    add_payment_card, get_all_payment_cards, toggle_payment_card, delete_payment_card
 )
 from database import (
     get_vpn_plans, save_vpn_plan, delete_vpn_plan,
@@ -59,7 +59,7 @@ from menus import (
     build_vpn_plans, get_main_menu_keyboard, get_free_trial_keyboard, get_vpn_plans_keyboard,
     get_back_to_main_button, get_configs_keyboard, get_config_status_keyboard,
     get_admin_approval_keyboard, get_support_keyboard, get_admin_menu_keyboard, get_vpn_extend_plans_keyboard,
-    get_buy_allow_keyboard, get_extend_all_client_day, get_wallet_keyboard, get_payment_method_keyboard,
+    get_buy_allow_keyboard, get_extend_all_client_day, get_wallet_keyboard, get_payment_method_keyboard, telegram_payment_cards,
     get_server_selection_keyboard, get_admin_servers_keyboard, get_admin_server_actions_keyboard,
     get_admin_server_fields_keyboard, get_admin_extend_server_keyboard,
     get_admin_cards_keyboard, get_admin_card_actions_keyboard
@@ -692,7 +692,7 @@ def _cancel_payment_keyboard():
 async def prompt_wallet_topup_amount(query, context: ContextTypes.DEFAULT_TYPE):
     """Ask the user to enter a wallet top-up amount."""
     _clear_payment_context(context)
-    if not get_active_payment_cards():
+    if not telegram_payment_cards():
         await query.edit_message_text("شارژ با کارت فعلاً در دسترس نیست.", reply_markup=get_wallet_keyboard())
         return
     context.user_data['awaiting_wallet_topup_amount'] = True
@@ -725,7 +725,7 @@ async def prompt_payment_method(query, context: ContextTypes.DEFAULT_TYPE, order
 
 async def prompt_direct_receipt(query, context: ContextTypes.DEFAULT_TYPE, order):
     """Ask the user to send a receipt for a direct payment request."""
-    cards = get_active_payment_cards()
+    cards = telegram_payment_cards()
     if not cards:
         await prompt_payment_method(query, context, order)
         return
@@ -2418,7 +2418,7 @@ async def handle_support_message(update: Update, context: ContextTypes.DEFAULT_T
             await update.message.reply_text("مبلغ نامعتبر است. لطفاً یک عدد بزرگتر از صفر ارسال کنید.")
             return
 
-        cards = get_active_payment_cards()
+        cards = telegram_payment_cards()
         if not cards:
             _clear_payment_context(context)
             await update.message.reply_text("شارژ با کارت فعلاً در دسترس نیست.", reply_markup=get_wallet_keyboard())

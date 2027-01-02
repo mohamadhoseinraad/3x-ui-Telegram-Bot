@@ -33,6 +33,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          labels: org.opencontainers.image.revision=${{ github.sha }}
           file: ./Dockerfile
           push: ${{ github.event_name == 'push' }}
           # A release of an older commit must not move latest.
