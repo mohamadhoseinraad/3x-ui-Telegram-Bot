@@ -1,7 +1,9 @@
 """Atlas Pay hosted checkout. Provider data alone determines payment status."""
+import re
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from html import escape
 from urllib.parse import urlsplit
 
 import httpx
@@ -52,6 +54,48 @@ def telegram_link(value):
     return value
 
 
+def destination_lines(data):
+    """Only show a complete destination explicitly identified by this order."""
+    number = re.sub(r"[ -]", "", str(data.get("cardNumber", "")))
+    if not re.fullmatch(r"[0-9]{16}", number):
+        return []
+    lines = [f"💳 شماره کارت مقصد: <code>{number}</code>"]
+    for label, value in (("👤 به نام", data.get("cardHolderName")), ("🏦 بانک", data.get("bankName"))):
+        if isinstance(value, str) and value.strip():
+            lines.append(f"{label}: <b>{escape(value.strip())}</b>")
+    return lines
+
+
+def checkout_message(order, data, deadline, payment_link, receipt_link):
+    base = int(order["amount"])
+    total = data["totalAmountToman"]
+    iran_time = deadline.astimezone(timezone(timedelta(hours=3, minutes=30)))
+    lines = [
+        "💳 <b>پرداخت کارت‌به‌کارت (اطلس‌پی)</b>",
+        escape(order["label"]), "",
+        f"💰 مبلغ پایه: <b>{base:,} تومان</b>",
+        f"➕ کارمزد و مبلغ شناسایی واریز: <b>{total - base:,} تومان</b>",
+        f"💵 مبلغ قابل پرداخت: <b>{total:,} تومان</b>",
+    ]
+    if order["kind"] == "wallet_topup":
+        lines.append(f"💼 مبلغ شارژ کیف پول پس از تأیید: <b>{base:,} تومان</b>")
+    lines.extend([
+        "", "⚠️ مبلغ قابل پرداخت را دقیقاً و بدون گرد کردن واریز کنید. اختلاف مبلغ ممکن است باعث تأخیر یا لغو سفارش شود.", "",
+    ])
+    lines.extend(destination_lines(data) or [
+        "💳 برای دیدن شماره کارت مقصد، دکمه «پرداخت» را بزنید. فقط به کارت همین سفارش واریز کنید.",
+    ])
+    lines.extend([
+        "", f"⏱ مهلت پرداخت: ۲۰ دقیقه از زمان ثبت سفارش، تا ساعت <b>{iran_time:%H:%M:%S}</b> به وقت ایران ({iran_time:%Y-%m-%d})",
+        f"🔖 کد پیگیری: <code>{escape(str(data['trackingCode']))}</code>",
+        "", "🌐 لینک پرداخت اطلس‌پی:", escape(payment_link), "",
+        "✅ پس از واریز منتظر تأیید خودکار بمانید. اگر بعد از ۲ دقیقه تأیید نشد، رسید را فقط یک بار در اطلس‌پی ارسال کنید.",
+    ])
+    if receipt_link:
+        lines.extend(["📎 ارسال تصویر رسید در ربات اطلس‌پی (بدون نیاز به مینی‌اپ):", escape(receipt_link)])
+    return "\n".join(lines)
+
+
 async def checkout(user_id, order):
     amount = order["amount"]
     if not eligible(amount):
@@ -67,18 +111,10 @@ async def checkout(user_id, order):
         raise ValueError("Invalid checkout details")
     payment_link = telegram_link(data["customerStartLink"])
     buttons = [[InlineKeyboardButton("💳 پرداخت", url=payment_link)]]
-    if data.get("receiptBotLink"):
-        buttons.append([InlineKeyboardButton("📎 ارسال رسید", url=telegram_link(data["receiptBotLink"]))])
-    text = (
-        f"اطلس‌پی | {order['label']}\n"
-        f"💰 مبلغ دقیق واریز با کارمزد: {total:,} تومان\n"
-        f"🔖 کد پیگیری: {data['trackingCode']}\n\n"
-        "اگر دکمه پرداخت باز نشد، لینک زیر را کپی کنید و در مرورگر باز کنید.\n"
-        f"{payment_link}\n\n"
-        "تا ۲۰ دقیقه پس از ایجاد سفارش، مبلغ را دقیقاً به کارت نمایش‌داده‌شده در صفحه پرداخت واریز کنید. "
-        "مبلغ را گرد نکنید. اگر بعد از ۲ دقیقه تأیید نشد، رسید را فقط یک بار در اطلس‌پی ارسال کنید.\n"
-        "پس از پرداخت، تأیید به‌صورت خودکار انجام می‌شود."
-    )
+    receipt_link = telegram_link(data["receiptBotLink"]) if data.get("receiptBotLink") else None
+    if receipt_link:
+        buttons.append([InlineKeyboardButton("📎 ارسال رسید", url=receipt_link)])
+    text = checkout_message(order, data, deadline, payment_link, receipt_link)
     pid = db.save_atlas_order(user_id, order, ref, oid, total, int(deadline.timestamp()))
     buttons.append([InlineKeyboardButton("🔄 بررسی پرداخت", callback_data=f"atlas_check_{pid}")])
     return text, InlineKeyboardMarkup(buttons)

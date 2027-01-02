@@ -50,7 +50,14 @@ class AtlasTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["customerTelegramId"], 42)
         self.assertEqual(db.get_atlas_order(1)["merchant_ref"], payload["merchantOrderRef"])
         self.assertFalse(db.get_pending_payments())
-        self.assertIn("101,234", message.reply_text.await_args.args[0])
+        text = message.reply_text.await_args.args[0]
+        self.assertIn("101,234", text)
+        self.assertIn("100,000", text)
+        self.assertIn("1,234 تومان", text)
+        self.assertIn("03:30:00", text)
+        self.assertIn("برای دیدن شماره کارت", text)
+        self.assertIn(self.api.return_value["receiptBotLink"], text.splitlines())
+        self.assertEqual(message.reply_text.await_args.kwargs["parse_mode"], "HTML")
         buttons = message.reply_text.await_args.kwargs["reply_markup"].inline_keyboard
         self.assertEqual(buttons[0][0].url, self.api.return_value["customerStartLink"])
         self.assertIn(buttons[0][0].url, message.reply_text.await_args.args[0].splitlines())
@@ -58,6 +65,33 @@ class AtlasTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(buttons[2][0].callback_data, "atlas_check_1")
         self.assertEqual(len(buttons), 3)
         self.assertFalse(self.context.user_data)
+
+    async def test_atlas_card_details_belong_only_to_checkout_message(self):
+        number = "0" * 16
+        self.api.return_value = dict(
+            orderId=55, trackingCode="abc", totalAmountToman=560830,
+            paymentDeadlineAt="2099-01-01T22:00:00Z",
+            customerStartLink="https://t.me/test/pay?startapp=test",
+            receiptBotLink="https://t.me/test?start=test",
+            cardNumber=number, cardHolderName="A & B", bankName="<Bank>",
+        )
+        order = bot._build_order("service", "Test <plan>", 2, 500000, "back", server_id="second")
+        with patch.object(config, "TELEGRAM_DIRECT_PAY", False):
+            text, keyboard = await atlaspay.checkout(42, order)
+        self.assertIn(f"<code>{number}</code>", text)
+        for value in ("A &amp; B", "&lt;Bank&gt;", "Test &lt;plan&gt;", "560,830", "60,830",
+                      "2099-01-02", "<code>abc</code>"):
+            self.assertIn(value, text)
+        self.assertNotIn("برای دیدن شماره کارت", text)
+        self.assertNotIn("شارژ کیف پول", text)
+        self.assertEqual(keyboard.inline_keyboard[1][0].url, self.api.return_value["receiptBotLink"])
+        self.assertNotIn(number, str(dict(db.get_atlas_order(1))))
+        self.assertNotIn(number, str(dict(db.get_payment_record(1))))
+
+    def test_masked_or_invalid_card_is_never_a_destination(self):
+        for number in (None, "0000********0000", "123", "0" * 17):
+            self.assertEqual(atlaspay.destination_lines(dict(
+                cardNumberMasked="0000********0000", cardNumber=number, cardHolderName="Unknown")), [])
 
     def test_menu_and_amount_limits(self):
         def offered(value):

@@ -1014,7 +1014,7 @@ async def start_atlas_checkout(user_id, context, order, send):
         await context.bot.send_message(chat_id=user_id, text="ساخت سفارش اطلس‌پی ممکن نشد. دوباره تلاش کنید.")
         return
     _clear_payment_context(context)
-    await send(text, reply_markup=keyboard, disable_web_page_preview=True)
+    await send(text, reply_markup=keyboard, parse_mode="HTML", disable_web_page_preview=True)
 
 
 ATLAS_MESSAGES = {

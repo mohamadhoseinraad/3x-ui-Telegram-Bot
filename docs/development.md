@@ -101,7 +101,11 @@ requires a configured proxy in that mode and never retries directly. No incoming
 
 - On a purchase or extension, select **پرداخت با اطلس‌پی**. For top-ups choose
   **کیف پول → شارژ با اطلس‌پی**. The default accepted range is 50,000 to
-  2,000,000 whole toman. The hosted page shows payment details. The customer
+  2,000,000 whole toman. Ask Atlas Pay support to enable **نمایش مستقیم اطلاعات پرداخت**
+  to show the order's full destination card, holder and bank in the private checkout
+  message. Without a full card, customers must open the payment page. The receipt
+  bot link works independently of the Mini App. Atlas Pay cards are independent
+  of `TELEGRAM_DIRECT_PAY` and are never saved in the local payment record. The customer
   should transfer the exact gateway total. Only the base amount counts toward
   the wallet or referral calculation.
 - The SQLite initialization adds `atlas_orders` and links it to the existing
