@@ -52,6 +52,9 @@ class AtlasTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(db.get_pending_payments())
         self.assertIn("101,234", message.reply_text.await_args.args[0])
         buttons = message.reply_text.await_args.kwargs["reply_markup"].inline_keyboard
+        self.assertEqual(buttons[0][0].url, self.api.return_value["customerStartLink"])
+        self.assertIn(buttons[0][0].url, message.reply_text.await_args.args[0].splitlines())
+        self.assertTrue(message.reply_text.await_args.kwargs["disable_web_page_preview"])
         self.assertEqual(buttons[2][0].callback_data, "atlas_check_1")
         self.assertEqual(len(buttons), 3)
         self.assertFalse(self.context.user_data)
@@ -65,7 +68,7 @@ class AtlasTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(offered(amount))
         with patch.object(config, "ATLASPAY_API_KEY", ""):
             self.assertFalse(offered(100000))
-            self.assertEqual(len(menus.get_wallet_keyboard().inline_keyboard), 2)
+            self.assertEqual(len(menus.get_wallet_keyboard().inline_keyboard), 1)
 
     async def test_owner_only_and_idempotent_after_restart(self):
         pid = self.save()

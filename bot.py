@@ -201,6 +201,7 @@ def _clear_payment_context(context: ContextTypes.DEFAULT_TYPE):
     """Remove temporary payment-related state from user data."""
     for key in (
         'pending_order',
+        'receipt_message',
         'awaiting_direct_receipt',
         'awaiting_atlas_amount',
         'awaiting_wallet_topup_amount',
@@ -262,13 +263,8 @@ async def _fulfill_order_with_wallet(query, user_id, context, order):
         await query.edit_message_text(
             f"موجودی کیف پول شما کافی نیست.\n\n"
             f"موجودی فعلی: {_format_wallet_amount(balance)}\n"
-            f"مبلغ مورد نیاز: {_format_wallet_amount(cost)}\n\n"
-            "می‌توانید کیف پول را شارژ کنید یا پرداخت مستقیم را انتخاب کنید.",
-            reply_markup=InlineKeyboardMarkup([
-                [InlineKeyboardButton("➕ شارژ کیف پول", callback_data="wallet_topup")],
-                [InlineKeyboardButton("💳 پرداخت مستقیم", callback_data="pay_direct")],
-                [InlineKeyboardButton("🔙 بازگشت", callback_data=order['back_callback'])],
-            ])
+            f"مبلغ مورد نیاز: {_format_wallet_amount(cost)}",
+            reply_markup=get_payment_method_keyboard(order['back_callback'], cost, insufficient=True)
         )
         return False
 
@@ -397,6 +393,7 @@ async def _fulfill_order_with_wallet(query, user_id, context, order):
 # Command handlers
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle the /start command"""
+    _clear_payment_context(context)
     user = update.effective_user
     referrer_user_id = _parse_referrer_arg(context.args)
     if referrer_user_id == user.id:
@@ -563,6 +560,19 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     data = query.data
     user_id = query.from_user.id
 
+    if data == "pay_direct" and context.user_data.get("awaiting_direct_receipt"):
+        return
+    if data == "cancel_payment":
+        if context.user_data.get("receipt_message") == (query.message.chat_id, query.message.message_id):
+            _clear_payment_context(context)
+            await show_main_menu(query)
+        return
+
+    if (context.user_data.get("awaiting_direct_receipt")
+            or context.user_data.get("awaiting_wallet_topup_receipt")
+            or context.user_data.get("awaiting_wallet_topup_amount")):
+        _clear_payment_context(context)
+
     if data != "atlas_topup":
         context.user_data.pop("awaiting_atlas_amount", None)
 
@@ -675,10 +685,17 @@ async def show_referral_info(query, user_id, context: ContextTypes.DEFAULT_TYPE)
     )
 
 
+def _cancel_payment_keyboard():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("❌ انصراف", callback_data="cancel_payment")]])
+
+
 async def prompt_wallet_topup_amount(query, context: ContextTypes.DEFAULT_TYPE):
     """Ask the user to enter a wallet top-up amount."""
+    _clear_payment_context(context)
+    if not get_active_payment_cards():
+        await query.edit_message_text("شارژ با کارت فعلاً در دسترس نیست.", reply_markup=get_wallet_keyboard())
+        return
     context.user_data['awaiting_wallet_topup_amount'] = True
-    context.user_data.pop('awaiting_wallet_topup_receipt', None)
     await query.edit_message_text(
         "مبلغ شارژ کیف پول را ارسال کنید.",
         reply_markup=InlineKeyboardMarkup([
@@ -708,10 +725,10 @@ async def prompt_payment_method(query, context: ContextTypes.DEFAULT_TYPE, order
 
 async def prompt_direct_receipt(query, context: ContextTypes.DEFAULT_TYPE, order):
     """Ask the user to send a receipt for a direct payment request."""
-    context.user_data['pending_order'] = order
-    context.user_data['awaiting_direct_receipt'] = True
-    context.user_data.pop('awaiting_wallet_topup_amount', None)
-    context.user_data.pop('awaiting_wallet_topup_receipt', None)
+    cards = get_active_payment_cards()
+    if not cards:
+        await prompt_payment_method(query, context, order)
+        return
 
     server_id = order.get('server_id')
     srv = get_server(server_id) if server_id else None
@@ -720,18 +737,14 @@ async def prompt_direct_receipt(query, context: ContextTypes.DEFAULT_TYPE, order
     await query.edit_message_text(
         f"لطفاً تصویر فیش پرداخت یا شماره پیگیری را برای {order['label']} ارسال کنید.{server_info}\n\n"
         "پس از تأیید ادمین، سرویس شما فعال یا تمدید خواهد شد.\n"
-        f"{get_payment_msg(get_active_payment_cards())}",
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton("❌ انصراف", callback_data=order['back_callback'])]
-        ])
+        f"{get_payment_msg(cards)}",
+        reply_markup=_cancel_payment_keyboard()
     )
+    context.user_data['pending_order'] = order
+    context.user_data['awaiting_direct_receipt'] = True
+    context.user_data['receipt_message'] = (query.message.chat_id, query.message.message_id)
 
-def _clear_direct_payment_context(context: ContextTypes.DEFAULT_TYPE):
-    """Clear direct-payment flags after a receipt has been stored."""
-    for key in ('awaiting_direct_receipt', 'pending_order'):
-        context.user_data.pop(key, None)
 
-# Handler functions for various actions
 async def handle_check_status(query, user_id):
     """Handle the check status option"""
     configs = get_user_configs(user_id)
@@ -1001,7 +1014,7 @@ async def start_atlas_checkout(user_id, context, order, send):
         await context.bot.send_message(chat_id=user_id, text="ساخت سفارش اطلس‌پی ممکن نشد. دوباره تلاش کنید.")
         return
     _clear_payment_context(context)
-    await send(text, reply_markup=keyboard)
+    await send(text, reply_markup=keyboard, disable_web_page_preview=True)
 
 
 ATLAS_MESSAGES = {
@@ -1214,7 +1227,7 @@ async def process_receipt_submission(update: Update, context: ContextTypes.DEFAU
     if context.user_data.get('awaiting_direct_receipt') and context.user_data.get('pending_order'):
         order = context.user_data['pending_order']
         if not _order_is_available(order):
-            _clear_direct_payment_context(context)
+            _clear_payment_context(context)
             await update.message.reply_text("این پلن دیگر در دسترس نیست.", reply_markup=InlineKeyboardMarkup(keyboard))
             return
         payment_type = 'extension' if order['kind'] == 'extension' else 'service'
@@ -1238,7 +1251,7 @@ async def process_receipt_submission(update: Update, context: ContextTypes.DEFAU
             "پس از تأیید، سرویس برای شما فعال یا تمدید خواهد شد.",
             reply_markup=InlineKeyboardMarkup(keyboard)
         )
-        _clear_direct_payment_context(context)
+        _clear_payment_context(context)
         return
 
 
@@ -2405,14 +2418,21 @@ async def handle_support_message(update: Update, context: ContextTypes.DEFAULT_T
             await update.message.reply_text("مبلغ نامعتبر است. لطفاً یک عدد بزرگتر از صفر ارسال کنید.")
             return
 
-        context.user_data['wallet_topup_amount'] = wallet_amount
-        context.user_data['awaiting_wallet_topup_amount'] = False
-        context.user_data['awaiting_wallet_topup_receipt'] = True
-        await update.message.reply_text(
+        cards = get_active_payment_cards()
+        if not cards:
+            _clear_payment_context(context)
+            await update.message.reply_text("شارژ با کارت فعلاً در دسترس نیست.", reply_markup=get_wallet_keyboard())
+            return
+        prompt = await update.message.reply_text(
             f"مبلغ {_format_wallet_amount(wallet_amount)} ثبت شد.\n"
             "اکنون تصویر فیش پرداخت یا شماره پیگیری/رسید متنی را ارسال کنید.\n"
-            f"{get_payment_msg(get_active_payment_cards())}"
+            f"{get_payment_msg(cards)}",
+            reply_markup=_cancel_payment_keyboard()
         )
+        context.user_data.pop('awaiting_wallet_topup_amount', None)
+        context.user_data['wallet_topup_amount'] = wallet_amount
+        context.user_data['awaiting_wallet_topup_receipt'] = True
+        context.user_data['receipt_message'] = (prompt.chat_id, prompt.message_id)
         return
 
     # Admin providing manual config for manual servers

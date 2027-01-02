@@ -65,13 +65,16 @@ async def checkout(user_id, order):
     if (type(oid) is not int or oid <= 0 or type(total) is not int or total < amount
             or deadline.tzinfo is None or deadline.timestamp() <= time.time()):
         raise ValueError("Invalid checkout details")
-    buttons = [[InlineKeyboardButton("💳 پرداخت", url=telegram_link(data["customerStartLink"]))]]
+    payment_link = telegram_link(data["customerStartLink"])
+    buttons = [[InlineKeyboardButton("💳 پرداخت", url=payment_link)]]
     if data.get("receiptBotLink"):
         buttons.append([InlineKeyboardButton("📎 ارسال رسید", url=telegram_link(data["receiptBotLink"]))])
     text = (
         f"اطلس‌پی | {order['label']}\n"
         f"💰 مبلغ دقیق واریز با کارمزد: {total:,} تومان\n"
         f"🔖 کد پیگیری: {data['trackingCode']}\n\n"
+        "اگر دکمه پرداخت باز نشد، لینک زیر را کپی کنید و در مرورگر باز کنید.\n"
+        f"{payment_link}\n\n"
         "تا ۲۰ دقیقه پس از ایجاد سفارش، مبلغ را دقیقاً به کارت نمایش‌داده‌شده در صفحه پرداخت واریز کنید. "
         "مبلغ را گرد نکنید. اگر بعد از ۲ دقیقه تأیید نشد، رسید را فقط یک بار در اطلس‌پی ارسال کنید.\n"
         "پس از پرداخت، تأیید به‌صورت خودکار انجام می‌شود."

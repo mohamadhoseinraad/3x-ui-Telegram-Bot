@@ -6,7 +6,7 @@ import atlaspay
 import time
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
-from database import DEFAULT_VPN_PLANS, get_vpn_plans
+from database import DEFAULT_VPN_PLANS, get_vpn_plans, get_active_payment_cards
 from plan_expiry import plan_expiry_label, plan_expiry_ms
 
 VPN_PLANS = {plan['plan_key']: plan for plan in DEFAULT_VPN_PLANS}
@@ -120,21 +120,24 @@ def get_wallet_keyboard():
     rows = []
     if atlaspay.enabled():
         rows.append([InlineKeyboardButton("💳 شارژ با اطلس‌پی", callback_data="atlas_topup")])
-    return InlineKeyboardMarkup(rows + [
-        [InlineKeyboardButton("➕ شارژ کیف پول", callback_data="wallet_topup")],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="back_to_main")]
-    ])
+    if get_active_payment_cards():
+        rows.append([InlineKeyboardButton("➕ شارژ کیف پول", callback_data="wallet_topup")])
+    return InlineKeyboardMarkup(rows + get_back_to_main_button())
 
 
-def get_payment_method_keyboard(back_callback="back_to_main", amount=0):
+def get_payment_method_keyboard(back_callback="back_to_main", amount=0, *, insufficient=False):
     rows = []
     if atlaspay.eligible(amount):
         rows.append([InlineKeyboardButton("💳 پرداخت با اطلس‌پی", callback_data="pay_atlas")])
-    return InlineKeyboardMarkup(rows + [
-        [InlineKeyboardButton("💰 پرداخت با کیف پول", callback_data="pay_wallet")],
-        [InlineKeyboardButton("💳 پرداخت مستقیم", callback_data="pay_direct")],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data=back_callback)]
-    ])
+    if not insufficient:
+        rows.append([InlineKeyboardButton("💰 پرداخت با کیف پول", callback_data="pay_wallet")])
+    if get_active_payment_cards():
+        if insufficient:
+            rows.append([InlineKeyboardButton("➕ شارژ کیف پول", callback_data="wallet_topup")])
+        rows.append([InlineKeyboardButton("💳 پرداخت مستقیم", callback_data="pay_direct")])
+    rows.append([InlineKeyboardButton("🔙 بازگشت", callback_data=back_callback)])
+    return InlineKeyboardMarkup(rows)
+
 
 # Back to main menu button
 def get_back_to_main_button():

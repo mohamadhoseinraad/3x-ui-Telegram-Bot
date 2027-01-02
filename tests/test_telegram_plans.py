@@ -115,6 +115,72 @@ class TelegramPlanTests(unittest.IsolatedAsyncioTestCase):
             await bot.handle_free_trial(self.query, callback, 42, self.context)
         self.assertEqual(create.call_count, 2)
 
+    async def test_direct_payment_requires_active_card_and_cancel_stops_receipts(self):
+        self.init_catalog()
+        plan = self.add_plan()
+        db.set_server_plan_active("alpha", plan["plan_id"], True)
+        ref = db.get_server("alpha")["server_ref"]
+        await bot.handle_plan_selection(self.query, f"offer_{ref}_{plan['plan_id']}", 42, self.context)
+
+        def buttons():
+            markup = self.query.edit_message_text.call_args.kwargs["reply_markup"]
+            return [button.callback_data for row in markup.inline_keyboard for button in row]
+
+        async def click(data):
+            self.query.data = data
+            await bot.callback_handler(SimpleNamespace(callback_query=self.query), self.context)
+
+        self.assertNotIn("pay_direct", buttons())
+        await click("pay_wallet")
+        self.assertNotIn("pay_direct", buttons())
+        self.assertNotIn("wallet_topup", buttons())
+        db.add_payment_card("test", "test")
+        await click("pay_wallet")
+        self.assertIn("pay_direct", buttons())
+        card_id = db.get_active_payment_cards()[0]["card_id"]
+        db.toggle_payment_card(card_id)
+        await click("pay_direct")
+        self.assertNotIn("pay_direct", buttons())
+        self.assertNotIn("awaiting_direct_receipt", self.context.user_data)
+
+        db.toggle_payment_card(card_id)
+        await click("pay_direct")
+        self.assertIn("cancel_payment", buttons())
+        self.query.message.message_id = 4
+        await click("cancel_payment")
+        self.assertTrue(self.context.user_data["awaiting_direct_receipt"])
+        self.query.message.message_id = 5
+        await click("cancel_payment")
+        self.assertNotIn("pending_order", self.context.user_data)
+        self.assertNotIn("awaiting_direct_receipt", self.context.user_data)
+        update = SimpleNamespace(effective_user=self.user, message=SimpleNamespace(
+            text="hello", photo=[SimpleNamespace(file_id="test")], reply_text=AsyncMock()))
+        with patch.object(bot, "process_receipt_submission") as submit:
+            await bot.handle_support_message(update, self.context)
+            await bot.handle_receipt(update, self.context)
+            submit.assert_not_called()
+
+    async def test_card_topup_deactivation_and_cancel(self):
+        self.init_catalog()
+        db.add_payment_card("test", "test")
+        card_id = db.get_active_payment_cards()[0]["card_id"]
+        reply = AsyncMock(return_value=SimpleNamespace(chat_id=42, message_id=6))
+        update = SimpleNamespace(effective_user=self.user, message=SimpleNamespace(text="100", reply_text=reply))
+        await bot.prompt_wallet_topup_amount(self.query, self.context)
+        db.toggle_payment_card(card_id)
+        await bot.handle_support_message(update, self.context)
+        self.assertNotIn("awaiting_wallet_topup_receipt", self.context.user_data)
+
+        db.toggle_payment_card(card_id)
+        await bot.prompt_wallet_topup_amount(self.query, self.context)
+        await bot.handle_support_message(update, self.context)
+        self.assertTrue(self.context.user_data["awaiting_wallet_topup_receipt"])
+        self.query.data = reply.call_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+        self.query.message.message_id = 6
+        await bot.callback_handler(SimpleNamespace(callback_query=self.query), self.context)
+        self.assertNotIn("awaiting_wallet_topup_receipt", self.context.user_data)
+        self.assertNotIn("wallet_topup_amount", self.context.user_data)
+
     async def test_payment_approval_uses_the_order_snapshot(self):
         self.init_catalog()
         plan = self.add_plan()

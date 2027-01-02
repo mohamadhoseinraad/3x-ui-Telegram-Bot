@@ -45,7 +45,7 @@ class AdminRouteTests(unittest.IsolatedAsyncioTestCase):
         db.init_db()
         self.assertFalse(atlaspay.eligible(50000))
         self.assertTrue(atlaspay.use_proxy())
-        self.assertEqual(len(menus.get_wallet_keyboard().inline_keyboard), 2)
+        self.assertEqual(len(menus.get_wallet_keyboard().inline_keyboard), 1)
         await self.click("admin_atlas_on")
         await self.click("admin_atlas_direct")
         self.assertTrue(atlaspay.eligible(50000))
