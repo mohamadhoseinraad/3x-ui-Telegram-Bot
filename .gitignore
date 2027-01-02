@@ -5,3 +5,8 @@ __pycache__
 venv
 .idea
 .DS_Store
+*.pem
+*.key
+*.pfx
+*.p12
+.dist/

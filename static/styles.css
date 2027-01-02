@@ -14,6 +14,7 @@
 }
 
 body {
+  min-height:100vh;
   margin: 0;
   font-family: "Segoe UI", Tahoma, sans-serif;
   color: var(--ink);
@@ -290,3 +291,38 @@ html[dir="rtl"] .badge { margin-left: 0; margin-right: 0.55rem; }
 
 html[dir="rtl"] th, html[dir="rtl"] td { text-align: right; }
 
+
+.portal { display:grid; grid-template-columns:minmax(220px, 1fr) minmax(0, 2.45fr); gap:1.25rem; align-items:start; }
+.portal > .card { padding:clamp(1rem, 3vw, 2rem); min-width:0; border-radius:20px; }
+.portal-account { background:var(--brand-dark); color:white; border:0; overflow-wrap:anywhere; }
+.portal-account h2 { font-size:.95rem; font-weight:400; margin-block:1.5rem .3rem; }
+.portal-balance { font-size:1.8rem; font-weight:700; margin:0; }
+.portal-balance small { font-size:1rem; font-weight:400; }
+.portal-user { font-weight:700; margin:0; }
+.portal-account form { margin-top:1rem; }
+.portal-account input, .portal input[type=file] { min-width:0; width:100%; }
+.portal-tools { color:white; display:block; padding-block-start:1rem; border-top:1px solid #ffffff50; }
+.portal-panel h2 { margin:0 0 1.2rem; }
+.portal-message { white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.95; margin-block-end:1.25rem; unicode-bidi:plaintext; }
+.portal-keys { display:grid; gap:.65rem; }
+.root-keys { grid-template-columns:repeat(2,minmax(0,1fr)); }
+.portal-row { display:flex; flex-wrap:wrap; gap:.5rem; min-width:0; }
+.portal-row > * { flex:1 1 9rem; text-align:center; min-width:0; overflow-wrap:anywhere; padding:.9rem; border:1px solid var(--line); background:#eef6ef; color:var(--brand-dark); font-weight:600; line-height:1.6; border-radius:12px; }
+.portal-row > :hover { background:var(--brand); color:white; }
+.portal-prompt { margin-block:1.2rem; }
+.portal-prompt .actions { align-items:center; }
+.portal-home { display:inline-block; margin-block-start:1.4rem; }
+.portal-photo { display:block; max-width:100%; max-height:60vh; margin:1rem auto; }
+:focus-visible { outline:3px solid #cc8626; outline-offset:3px; }
+.topbar nav { flex-wrap:wrap; }
+@media(max-width:720px) {
+  .portal,.root-keys { grid-template-columns:minmax(0,1fr); gap:.6rem; }
+  .portal > .card { margin:0; }
+  .portal-account h2,.portal-account p { margin:.25rem 0; }
+  .portal-account .portal-balance { font-size:1.4rem; }
+  .topbar { position:static; }
+  .topbar-inner { flex-wrap:wrap; padding-block:.7rem; }
+  .topbar h1 { font-size:1.2rem; margin:0; }
+}
+
+.root-keys .portal-row:has(> :nth-child(2)) { grid-column:1 / -1; }

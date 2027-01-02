@@ -21,27 +21,17 @@
         <tbody>
           {% for c in configs %}
           <tr>
-            <td>{{ c.email }}</td>
-            <td>{{ 'Active' if c.is_active else 'Disabled' }}</td>
-            <td>{{ c.remaining_gb }} GB</td>
+            <td><bdi>{{ c.email }}</bdi><br>{{ c.server_name or '—' }}</td>
+            <td>{{ t('service_active' if c.is_active else 'service_inactive') }}</td>
+            <td>{{ c.remaining_gb | default('—') }} GB</td>
             <td>{{ c.total_gb }} GB</td>
-            <td>{{ c.remaining_time_display }}</td>
-            <td>{{ c.expiry_date }}</td>
-            <td><textarea rows="2" readonly>{{ c.vless_link }}</textarea></td>
-          </tr>
-          <tr>
-            <td colspan="7">
-              <form method="post" action="{{ url_for('extend_config_request') }}" class="inline-form">
-                <input type="hidden" name="email" value="{{ c.email }}">
-                <select name="gb_amount" required>
-                  <option value="10">Extend +10GB</option>
-                  <option value="30">Extend +30GB</option>
-                  <option value="40">Extend +40GB</option>
-                  <option value="50">Extend +50GB</option>
-                </select>
-                <input type="text" name="receipt" placeholder="{{ t('receipt_hint') }}" required>
-                <button type="submit">{{ t('submit_extension') }}</button>
-              </form>
+            <td>{{ c.remaining_time_display or '—' }}</td>
+            <td>{{ c.expiry_date or '—' }}</td>
+            <td>
+              {% for link in (c.vless_link, c.subscription) if link %}
+              <textarea rows="2" readonly dir="ltr" aria-label="{{ t('link') }}">{{ link }}</textarea>
+              {% endfor %}
+              <a href="{{ url_for('service_detail', config_id=c.config_id) }}">{{ t('service_actions') }}</a>
             </td>
           </tr>
           {% endfor %}

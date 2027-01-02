@@ -1,0 +1,58 @@
+{% extends 'base.html' %}
+{% block content %}
+<div class="portal">
+  <aside class="card portal-account">
+    <p class="portal-user"><bdi>{{ session.username }}</bdi></p>
+    <h2>{{ t('mini_balance') }}</h2>
+    <p class="portal-balance"><bdi>{{ '{:,.0f}'.format(balance) }}</bdi> <small>{{ t('mini_toman') }}</small></p>
+    {% if screen.uid > 0 %}
+      <p>{{ t('linked') }} · <bdi>{{ screen.uid }}</bdi></p>
+    {% else %}
+      <form method="post" action="{{ url_for('update_telegram_user_id') }}" class="grid-form">
+        <input type="hidden" name="csrf" value="{{ session.csrf }}">
+        <label>{{ t('telegram_user_id_label') }}
+          <input name="telegram_user_id" inputmode="numeric" pattern="[0-9]{1,19}" value="{{ session.link_target or '' }}" required>
+        </label>
+        {% if session.link_target %}
+        <label>{{ t('code') }}<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{8}"></label>
+        <button>{{ t('save_telegram_user_id') }}</button>
+        {% endif %}
+        <button name="resend" value="1">{{ t('send_code') }}</button>
+      </form>
+    {% endif %}
+    {% if screen.admin %}<a class="portal-tools" href="{{ url_for('admin_tools') }}">{{ t('tools') }} ←</a>{% endif %}
+  </aside>
+  <section class="card portal-panel">
+    <h2>{{ t('admin_dashboard' if screen.admin else 'menu_title') }}</h2>
+    {% if screen.notice %}<p role="status" dir="auto">{{ screen.notice }}</p>{% endif %}
+    {% if screen.text %}<div class="portal-message" dir="auto">{{ screen.text }}</div>{% endif %}
+    {% if screen.photo %}<img class="portal-photo" alt="{{ t('receipt_image') }}" src="data:image/jpeg;base64,{{ screen.photo }}">{% endif %}
+    {% if screen.prompt %}
+    <form method="post" action="{{ url_for('web_interact') }}" enctype="multipart/form-data" class="grid-form portal-prompt">
+      <input type="hidden" name="csrf" value="{{ session.csrf }}">
+      <input type="hidden" name="nonce" value="{{ screen.nonce }}">
+      <label>{{ t('reply_input') }}<textarea name="text" rows="3" maxlength="4096" dir="auto" {% if not screen.receipt %}required{% endif %}></textarea></label>
+      {% if screen.receipt and screen.uid > 0 %}<label>{{ t('receipt_upload') }}<input type="file" name="receipt" accept="image/png,image/jpeg"></label>{% endif %}
+      {% if screen.state.awaiting_broadcast %}<label><input type="checkbox" name="confirm" required>{{ t('confirm_send') }}</label>{% endif %}
+      <div class="actions"><button>{{ t('submit_action') }}</button><a href="{{ url_for('admin_dashboard' if screen.admin else 'dashboard') }}">{{ t('menu_cancel') }}</a></div>
+    </form>
+    {% endif %}
+    <form class="portal-keys{% if not screen.text %} root-keys{% endif %}" method="post" action="{{ url_for('web_interact') }}">
+      <input type="hidden" name="csrf" value="{{ session.csrf }}">
+      <input type="hidden" name="nonce" value="{{ screen.nonce }}">
+      {% if mini_enabled and not screen.admin and not screen.text %}
+      <div class="portal-row"><a href="{{ url_for('configs_view') }}">{{ t('service_panel') }}</a></div>
+      {% endif %}
+      {% for row in screen.rows %}
+      <div class="portal-row">
+        {% for label, action, link in row %}
+          {% if link %}<a class="btn" href="{{ link }}" target="_blank" rel="noopener noreferrer">{{ label }}</a>
+          {% else %}<button name="action" value="{{ action }}" dir="auto">{{ label }}</button>{% endif %}
+        {% endfor %}
+      </div>
+      {% endfor %}
+    </form>
+    {% if screen.text %}<a class="portal-home" href="{{ url_for('admin_dashboard' if screen.admin else 'dashboard') }}">↩ {{ t('admin_dashboard' if screen.admin else 'dashboard') }}</a>{% endif %}
+  </section>
+</div>
+{% endblock %}

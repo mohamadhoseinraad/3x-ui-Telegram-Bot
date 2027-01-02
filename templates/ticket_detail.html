@@ -14,6 +14,7 @@
   </div>
 
   <form method="post" class="grid-form">
+    <input type="hidden" name="csrf" value="{{ session.csrf }}">
     <label>Reply
       <textarea name="message" rows="4" required></textarea>
     </label>
@@ -22,6 +23,7 @@
 
   {% if ticket_data.status != 'closed' %}
   <form method="post" class="inline-form">
+    <input type="hidden" name="csrf" value="{{ session.csrf }}">
     <input type="hidden" name="action" value="close">
     <button type="submit" class="danger">Close Ticket</button>
   </form>

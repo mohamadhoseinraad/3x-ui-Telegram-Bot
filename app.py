@@ -3,44 +3,40 @@ Web application for managing VPN services with the same core flows as the Telegr
 """
 
 import logging
+import os
+import secrets
 import random
+import re
 import sqlite3
 import string
 import time
-import uuid
 from datetime import datetime
 from functools import wraps
 
-from flask import Flask, flash, redirect, render_template, request, session, url_for
-from flask import make_response
+from flask import Flask, abort, flash, redirect, render_template, request, session, url_for
 from werkzeug.security import check_password_hash, generate_password_hash
 
+import web_menu
 import config
-from config import ADMIN_IDS, BOT_ID, DB_FILE, get_payment_msg
+import database as db
+from config import ADMIN_IDS, BOT_ID, DB_FILE
 from plan_expiry import plan_expiry_ms
-from service_links import generate_vless_link
+from service_links import generate_sub_link, generate_vless_link
 from database import (
     add_ticket_message,
     consume_invite_code,
-    check_trial_usage,
     close_ticket,
     create_invite_code,
     create_ticket,
     get_all_configs_with_users,
-    get_or_create_user,
     get_invite_code,
     get_web_account,
-    get_payment_info,
     get_payment_record,
     get_pending_payments,
     reject_gift_request,
     get_ticket_conversation,
-    get_vpn_plans,
     save_vpn_plan,
     delete_vpn_plan,
-    get_user_configs,
-    get_server_for_config,
-    get_active_payment_cards,
     get_config_by_client_id,
     get_user_tickets,
     has_web_accounts,
@@ -50,7 +46,6 @@ from database import (
     init_db,
     save_new_config,
     save_web_account,
-    save_payment_request,
     link_web_account_to_telegram_id,
     update_config_active_status,
     update_config_total_gb,
@@ -59,11 +54,9 @@ from database import (
     update_ticket_status,
     update_web_account_login,
     verify_ticket_access,
-    get_wallet_balance,
     credit_referral_bonus_if_first_service_purchase,
 )
 from db_utils import delete_config_by_client_id, get_all_db_configs
-from menus import VPN_PLANS, build_vpn_plans
 from xui_api import (
     create_client, default_server_id, delete_client, extend_client,
     get_all_clients_multi_server, get_client_status,
@@ -71,9 +64,36 @@ from xui_api import (
 from translations import translate
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 app = Flask(__name__)
-app.secret_key = "replace-this-with-a-secure-secret"
+app.secret_key = os.getenv("WEB_SECRET_KEY") or secrets.token_hex(32)
+app.config.update(SESSION_COOKIE_SAMESITE="Lax", SESSION_COOKIE_SECURE=bool(os.getenv("WEB_TLS_CERT")),
+                  MAX_CONTENT_LENGTH=10 * 1024 * 1024)
+
+
+@app.before_request
+def protect_forms():
+    if request.endpoint == "static":
+        return
+    if session.get("web_username") and current_user_id() is not None:
+        account = get_web_account(session["web_username"])
+        if not account or account["linked_user_id"] != current_user_id():
+            session.clear()
+            return redirect(url_for("login"))
+    if request.method == "POST":
+        if not session.get("csrf") or request.form.get("csrf") != session["csrf"]:
+            abort(403)
+    session.setdefault("csrf", secrets.token_urlsafe(32))
+
+
+@app.after_request
+def private_pages(response):
+    if request.endpoint != "static":
+        response.headers["Cache-Control"] = "private, no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["X-Frame-Options"] = "DENY"
+    return response
 
 
 @app.context_processor
@@ -84,13 +104,13 @@ def inject_globals():
     def t(key, **kwargs):
         return translate(key, lang, **kwargs)
 
-    return {"ADMIN_IDS": ADMIN_IDS, "BOT_ID": BOT_ID, "t": t, "lang": lang, "dir": dir}
+    return {"ADMIN_IDS": ADMIN_IDS, "BOT_ID": BOT_ID, "mini_enabled": bool(config.MINI_APP_URL), "t": t, "lang": lang, "dir": dir}
 
 
 @app.route('/set-lang/<lang>')
 def set_lang(lang):
-    if lang not in ('en', 'fa'):
-        return redirect(request.referrer or url_for('dashboard'))
+    if lang not in ("en", "fa"):
+        abort(404)
     session['lang'] = lang
     return redirect(request.referrer or url_for('dashboard'))
 
@@ -130,7 +150,6 @@ def admin_required(func):
 
 
 def _parse_plan_gb(plan_name):
-    import re
 
     if not plan_name:
         return 0
@@ -164,36 +183,6 @@ def _db_connection():
     return conn
 
 
-def _resolve_linked_user_id(username, reference_value=None):
-    candidates = []
-    if reference_value:
-        candidates.append(reference_value)
-    candidates.append(username)
-
-    conn = _db_connection()
-    try:
-        cursor = conn.cursor()
-        for candidate in candidates:
-            if isinstance(candidate, int):
-                cursor.execute("SELECT user_id FROM users WHERE user_id = ?", (candidate,))
-            else:
-                cleaned_value = candidate.lstrip("@")
-                if cleaned_value.isdigit():
-                    cursor.execute("SELECT user_id FROM users WHERE user_id = ?", (int(cleaned_value),))
-                else:
-                    cursor.execute(
-                        "SELECT user_id FROM users WHERE username = ? ORDER BY join_date DESC LIMIT 1",
-                        (cleaned_value,),
-                    )
-            row = cursor.fetchone()
-            if row:
-                return row["user_id"]
-    finally:
-        conn.close()
-
-    return None
-
-
 def _create_web_only_user(username):
     conn = _db_connection()
     try:
@@ -212,12 +201,6 @@ def _create_web_only_user(username):
         conn.close()
 
 
-def _config_limit_allows(total_gb):
-    policy = get_service_policy()
-    max_config_gb = policy['max_config_gb']
-    return max_config_gb <= 0 or total_gb <= max_config_gb
-
-
 @app.route("/")
 def home():
     if current_user_id() is None:
@@ -230,7 +213,6 @@ def login():
     if request.method == "POST":
         username = request.form.get("username", "").strip() or None
         password = request.form.get("password", "")
-        contact_info = request.form.get("contact_info", "").strip() or None
         invite_code = request.form.get("invite_code", "").strip().upper() or None
 
         if not username or not password:
@@ -247,11 +229,9 @@ def login():
 
             linked_user_id = account["linked_user_id"]
             if linked_user_id is None:
-                linked_user_id = _resolve_linked_user_id(username, contact_info)
-                if linked_user_id is None:
-                    linked_user_id = _create_web_only_user(username)
+                linked_user_id = _create_web_only_user(username)
 
-            update_web_account_login(username, contact_info, linked_user_id)
+            update_web_account_login(username, linked_user_id=linked_user_id)
         else:
             bootstrap_mode = not has_web_accounts()
 
@@ -265,41 +245,18 @@ def login():
                     flash("Invalid or already used invite code.", "error")
                     return render_template("login.html")
 
-            linked_user_id = _resolve_linked_user_id(username, contact_info)
-            if linked_user_id is None:
-                linked_user_id = _create_web_only_user(username)
+            linked_user_id = _create_web_only_user(username)
 
             password_hash = generate_password_hash(password)
-            save_web_account(username, password_hash, contact_info, linked_user_id)
+            save_web_account(username, password_hash, linked_user_id=linked_user_id)
 
             if not bootstrap_mode:
                 if not consume_invite_code(invite_code, username, linked_user_id):
                     flash("Invite code could not be consumed. Please try again.", "error")
                     return render_template("login.html")
 
-        # If the user provided a numeric Telegram id in contact_info and it is listed
-        # in ADMIN_IDS, prefer that id as the linked user so the web session has admin rights.
-        if contact_info and contact_info.isdigit():
-            try:
-                contact_tid = int(contact_info)
-            except ValueError:
-                contact_tid = None
-
-            if contact_tid and contact_tid in ADMIN_IDS:
-                # Ensure the Telegram user exists in users table and link the web account
-                try:
-                    get_or_create_user(contact_tid, username or str(contact_tid), username, None)
-                except Exception:
-                    # Non-fatal: continue even if user creation fails
-                    logger.exception("Failed to ensure admin user exists for web login")
-
-                try:
-                    update_web_account_login(username, contact_info, contact_tid)
-                except Exception:
-                    logger.exception("Failed to link web account to admin Telegram id")
-
-                linked_user_id = contact_tid
-
+        session.pop("link_target", None)
+        session["csrf"] = secrets.token_urlsafe(32)
         session["user_id"] = linked_user_id
         session["username"] = username
         session["web_username"] = username
@@ -319,14 +276,13 @@ def logout():
 @app.route("/dashboard")
 @login_required
 def dashboard():
-    web_account = get_web_account(session.get("web_username") or session.get("username") or "")
-    return render_template(
-        "dashboard.html",
-        is_admin_user=is_admin(),
-        allow_buy=config.ALLOW_BUY,
-        web_account=web_account,
-        telegram_user_id=current_user_id(),
-    )
+    return web_menu.menu_page()
+
+
+@app.route("/menu", methods=["GET", "POST"])
+@login_required
+def web_interact():
+    return web_menu.interact()
 
 
 @app.route("/account/telegram-id", methods=["POST"])
@@ -339,16 +295,23 @@ def update_telegram_user_id():
         flash("Unable to resolve the current web account.", "error")
         return redirect(url_for("dashboard"))
 
-    if not telegram_user_id_raw.isdigit():
+    if not re.fullmatch(r"[0-9]{1,19}", telegram_user_id_raw):
         flash("Telegram user id must be a numeric value.", "error")
         return redirect(url_for("dashboard"))
 
     telegram_user_id = int(telegram_user_id_raw)
+    if current_user_id() > 0 or not 0 < telegram_user_id < 2**63:
+        abort(400)
+    code = "" if "resend" in request.form else request.form.get("code", "").strip()
+    if not web_menu.verify_link(telegram_user_id, code):
+        return redirect(url_for("dashboard"))
     success, result = link_web_account_to_telegram_id(web_username, telegram_user_id)
     if not success:
         flash(result, "error")
         return redirect(url_for("dashboard"))
 
+    session.pop("link_target", None)
+    session["csrf"] = secrets.token_urlsafe(32)
     session["user_id"] = telegram_user_id
     flash("Telegram user id linked successfully.", "success")
     return redirect(url_for("dashboard"))
@@ -357,189 +320,53 @@ def update_telegram_user_id():
 @app.route("/configs")
 @login_required
 def configs_view():
-    user_id = current_user_id()
-    configs = get_user_configs(user_id)
-
-    rendered = []
-    for conf in configs:
-        _config_id, email, client_id, total_gb, _active = conf
-        server_id = get_server_for_config(email, user_id) or default_server_id()
-        status = get_client_status(server_id, email)
+    uid = current_user_id()
+    services = db.get_user_configs_with_server(uid)
+    for service in services:
+        sid = service["server_id"] or default_server_id()
+        server = db.get_server(sid)
+        if not server:
+            continue
+        if server["type"] == "manual":
+            expiry = db.get_manual_config_expiry(service["email"], uid, sid)
+            if expiry:
+                service["expiry_date"] = datetime.fromtimestamp(expiry / 1000).strftime("%Y-%m-%d %H:%M")
+            continue
+        service["vless_link"] = generate_vless_link(service["client_id"], service["email"], sid)
+        status = get_client_status(sid, service["email"])
         if status:
-            update_config_active_status(email, user_id, status["is_active"])
-            rendered.append(
-                {
-                    "email": email,
-                    "client_id": client_id,
-                    "total_gb": status["total_gb"],
-                    "remaining_gb": status["remaining_gb"],
-                    "remaining_time_display": status["remaining_time_display"],
-                    "expiry_date": status["expiry_date"],
-                    "is_active": status["is_active"],
-                    "vless_link": generate_vless_link(client_id, email, server_id),
-                }
-            )
-        else:
-            rendered.append(
-                {
-                    "email": email,
-                    "client_id": client_id,
-                    "total_gb": total_gb,
-                    "remaining_gb": "-",
-                    "remaining_time_display": "Unknown",
-                    "expiry_date": "Unknown",
-                    "is_active": False,
-                    "vless_link": generate_vless_link(client_id, email, server_id),
-                }
-            )
+            for field in ("total_gb", "remaining_gb", "remaining_time_display", "expiry_date", "is_active"):
+                service[field] = status[field]
+            if status.get("subId"):
+                service["subscription"] = generate_sub_link(status["subId"], sid)
+            update_config_active_status(service["email"], uid, status["is_active"])
+    return render_template("configs.html", configs=services)
 
-    return render_template("configs.html", configs=rendered)
+
+@app.get("/configs/<int:config_id>")
+@login_required
+def service_detail(config_id):
+    for service in db.get_user_configs_with_server(current_user_id()):
+        if service["config_id"] == config_id:
+            return web_menu.menu_page(action="status_" + service["email"])
+    abort(404)
 
 
 @app.route("/free-trial", methods=["POST"])
 @login_required
 def free_trial():
-    user_id = current_user_id()
-    trial_size = request.form.get("trial_size", "")
-
-    if trial_size not in {"1", "5"}:
-        flash("Invalid trial option.", "error")
-        return redirect(url_for("dashboard"))
-
-    gb_amount = int(trial_size)
-    policy = get_service_policy()
-    if policy['max_config_gb'] > 0 and gb_amount > policy['max_config_gb']:
-        flash(f"Trial size exceeds the configured limit of {policy['max_config_gb']} GB.", "error")
-        return redirect(url_for("dashboard"))
-
-    if check_trial_usage(user_id, gb_amount):
-        flash(f"You already used the {gb_amount}GB trial.", "error")
-        return redirect(url_for("dashboard"))
-
-    suffix = random_suffix()
-    username = session.get("username") or f"u{user_id}"
-    email = f"{username}_{suffix}@free"
-    if len(email) > 50:
-        email = f"u{user_id}_{suffix}@free_{gb_amount}_gb"
-
-    total_bytes = gb_amount * (1024 ** 3)
-    expiry_time = policy['global_expiry_time_ms']
-
-    server_id = default_server_id()
-    client_id, error = create_client(server_id, email, total_bytes, expiry_time)
-    if error:
-        flash(f"Failed to create trial: {error}", "error")
-        return redirect(url_for("dashboard"))
-
-    save_new_config(user_id, email, client_id, gb_amount, server_id)
-    vless_link = generate_vless_link(client_id, email, server_id)
-    flash(f"Trial created. Config: {vless_link}", "success")
-    return redirect(url_for("configs_view"))
+    return web_menu.menu_page(action="buy_service_gift")
 
 
 @app.route("/buy", methods=["GET", "POST"])
 @login_required
 def buy_service():
-    if request.method == "POST":
-        if not config.ALLOW_BUY:
-            flash("Buying is currently disabled.", "error")
-            return redirect(url_for("buy_service"))
-
-        plan_key = request.form.get("plan_key", "")
-        receipt_text = request.form.get("receipt", "").strip()
-
-        plans = build_vpn_plans(get_service_policy())
-        if plan_key not in plans:
-            flash("Invalid plan.", "error")
-            return redirect(url_for("buy_service"))
-
-        if not receipt_text:
-            flash("Receipt/reference is required.", "error")
-            return redirect(url_for("buy_service"))
-
-        plan = plans[plan_key]
-        policy = get_service_policy()
-        if policy['max_config_gb'] > 0 and float(plan.get("gb", 0)) > policy['max_config_gb']:
-            flash(f"Plan exceeds the configured limit of {policy['max_config_gb']} GB.", "error")
-            return redirect(url_for("buy_service"))
-
-        payment_id = save_payment_request(
-            current_user_id(),
-            plan["name"],
-            receipt_text,
-            "web",
-            plan.get("price"),
-            None,
-            None,
-            plan_key=plan_key,
-            plan_gb=plan.get("gb"),
-            server_id=default_server_id(),
-        )
-        flash(f"Payment request #{payment_id} submitted and waiting for admin approval.", "success")
-        return redirect(url_for("dashboard"))
-
-    cards = get_active_payment_cards()
-    return render_template(
-        "buy.html",
-        plans=build_vpn_plans(get_service_policy()),
-        allow_buy=config.ALLOW_BUY,
-        payment_msg=get_payment_msg(cards) if cards else "",
-    )
+    return web_menu.menu_page(action="buy_service")
 
 
 @app.route("/extend", methods=["POST"])
 @login_required
 def extend_config_request():
-    if not config.ALLOW_BUY:
-        flash("Buying is currently disabled.", "error")
-        return redirect(url_for("configs_view"))
-
-    user_id = current_user_id()
-    email = request.form.get("email", "").strip()
-    gb_amount_raw = request.form.get("gb_amount", "").strip()
-    receipt_text = request.form.get("receipt", "").strip()
-
-    if not gb_amount_raw.isdigit() or not receipt_text:
-        flash("Invalid extension request.", "error")
-        return redirect(url_for("configs_view"))
-
-    gb_amount = int(gb_amount_raw)
-    policy = get_service_policy()
-    client_id = None
-    current_total_gb = None
-    for conf in get_user_configs(user_id):
-        if conf[1] == email:
-            client_id = conf[2]
-            current_total_gb = float(conf[3])
-            break
-
-    if not client_id:
-        flash("Config not found.", "error")
-        return redirect(url_for("configs_view"))
-
-    if policy['max_config_gb'] > 0 and current_total_gb is not None and current_total_gb + gb_amount > policy['max_config_gb']:
-        flash(f"This extension would exceed the configured limit of {policy['max_config_gb']} GB.", "error")
-        return redirect(url_for("configs_view"))
-
-    # Support selecting a named plan for extension (admin-managed plans)
-    plan_key = request.form.get("plan_key", "").strip()
-    plans = build_vpn_plans(get_service_policy())
-    if plan_key:
-        if plan_key not in plans:
-            flash("Invalid plan selected.", "error")
-            return redirect(url_for("configs_view"))
-        plan = plans[plan_key]
-        plan_gb = int(plan.get("gb", gb_amount))
-        amount = plan.get("price")
-    else:
-        plan_gb = gb_amount
-        amount = 0
-    payment_id = save_payment_request(
-        user_id, f"تمدید {plan_gb}GB", f"EXT::{email}::{client_id}::{receipt_text}",
-        "extension", amount, email, client_id, plan_key=plan_key or None, plan_gb=plan_gb,
-        server_id=get_server_for_config(email, user_id) or default_server_id(),
-    )
-    flash(f"Extension payment request #{payment_id} submitted.", "success")
     return redirect(url_for("configs_view"))
 
 
@@ -609,10 +436,15 @@ def ticket_detail(ticket_id):
 @login_required
 @admin_required
 def admin_dashboard():
+    return web_menu.menu_page(admin=True)
+
+
+@app.route("/admin/tools")
+@login_required
+@admin_required
+def admin_tools():
     invite_codes = list_invite_codes()
-    policy = get_service_policy()
-    vpn_plans = get_vpn_plans(include_inactive=True)
-    return render_template("admin_dashboard.html", invite_codes=invite_codes, policy=policy, vpn_plans=vpn_plans)
+    return render_template("admin_dashboard.html", invite_codes=invite_codes)
 
 
 @app.route("/admin/settings", methods=["POST"])
@@ -655,11 +487,11 @@ def admin_create_invite_code():
     code_length_raw = request.form.get("code_length", "10").strip()
     if not code_length_raw.isdigit():
         flash("Invalid invite code length.", "error")
-        return redirect(url_for("admin_dashboard"))
+        return redirect(url_for("admin_tools"))
 
     code_length = max(6, min(int(code_length_raw), 32))
     alphabet = string.ascii_uppercase + string.digits
-    code = "".join(random.choices(alphabet, k=code_length))
+    code = "".join(secrets.choice(alphabet) for _ in range(code_length))
 
     try:
         create_invite_code(code, current_user_id())
@@ -667,7 +499,7 @@ def admin_create_invite_code():
     except sqlite3.IntegrityError:
         flash("Generated a duplicate invite code. Try again.", "error")
 
-    return redirect(url_for("admin_dashboard"))
+    return redirect(url_for("admin_tools"))
 
 
 @app.route("/admin/plans", methods=["POST"])
@@ -1003,11 +835,12 @@ def admin_extend_all():
 @admin_required
 def admin_toggle_buy():
     enabled = request.form.get("enabled", "no") == "yes"
-    config.ALLOW_BUY = enabled
+    db.set_sales_enabled(enabled)
     flash(f"Buying is now {'enabled' if enabled else 'disabled' }.", "success")
     return redirect(url_for("admin_dashboard"))
 
 
 if __name__ == "__main__":
     init_db()
-    app.run(host="0.0.0.0", port=5500, debug=True)
+    from web_server import tls_files
+    app.run(host="0.0.0.0", port=5500, ssl_context=tls_files())

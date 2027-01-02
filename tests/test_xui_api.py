@@ -107,9 +107,10 @@ class PanelTests(unittest.TestCase):
         self.enterContext(patch.object(app, "ADMIN_IDS", [1]))
         with client.session_transaction() as session:
             session["user_id"] = 1
+            session["csrf"] = "test"
         with patch.object(app, "get_client_status", return_value=dict(total_gb=3, expiry_time_ms=EXPIRY)), \
                 patch.object(app, "extend_client", return_value=(True, None)) as renew:
-            self.assertEqual(client.post(f"/admin/pending/{payment}/approve").status_code, 302)
+            self.assertEqual(client.post(f"/admin/pending/{payment}/approve", data={"csrf": "test"}).status_code, 302)
             renew.assert_called_once_with("new", "user@vpn", "test-uuid", 2, EXPIRY + 864000000)
         self.assertEqual(database.get_payment_record(payment)["status"], "approved")
 
@@ -131,9 +132,10 @@ class PanelTests(unittest.TestCase):
         self.enterContext(patch.object(app, "ADMIN_IDS", [1]))
         with client.session_transaction() as session:
             session["user_id"] = 1
+            session["csrf"] = "test"
         with patch.object(app, "create_client", return_value=("test-uuid", None)) as create:
             for _ in range(2):
-                self.assertEqual(client.post(f"/admin/pending/{payment}/approve").status_code, 302)
+                self.assertEqual(client.post(f"/admin/pending/{payment}/approve", data={"csrf": "test"}).status_code, 302)
             create.assert_called_once()
             self.assertEqual(create.call_args.args[0], "new")
             self.assertEqual(create.call_args.args[2], 3 * GB)

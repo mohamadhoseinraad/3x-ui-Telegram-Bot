@@ -36,7 +36,7 @@ from client_management import (
     handle_assign_client_message,
     pick_assign_user,
 )
-from config import BOT_TOKEN, TELEGRAM_PROXY_URL, ADMIN_IDS, BOT_ID, DB_FILE, MINI_APP_URL, ALLOW_BUY, get_payment_msg
+from config import BOT_TOKEN, TELEGRAM_PROXY_URL, ADMIN_IDS, BOT_ID, DB_FILE, MINI_APP_URL, get_payment_msg
 from database import (
     init_db, get_or_create_user, get_user_configs, save_new_config,
     update_config_active_status, get_client_id_by_email,
@@ -903,7 +903,7 @@ async def handle_support(query, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_plan_selection(query, plan_data, user_id, context: ContextTypes.DEFAULT_TYPE):
     """Handle the selection of a VPN plan."""
-    if not config.ALLOW_BUY:
+    if not db.sales_enabled():
         reply_markup = InlineKeyboardMarkup(get_back_to_main_button())
         await query.edit_message_text("فروش فعال نیست.", reply_markup=reply_markup)
         return
@@ -1149,7 +1149,7 @@ async def handle_payment_method_choice(query, data, user_id, context: ContextTyp
         return
 
     if data == 'pay_atlas':
-        if not atlaspay.eligible(order['amount']) or (order['kind'] == "service" and not config.ALLOW_BUY):
+        if not atlaspay.eligible(order['amount']) or (order['kind'] == "service" and not db.sales_enabled()):
             await query.edit_message_text("پرداخت با اطلس‌پی برای این سفارش در دسترس نیست.")
             return
         if query.message.chat_id != user_id:
@@ -2006,28 +2006,13 @@ async def prompt_service_policy_referral_percent(query, context: ContextTypes.DE
         ])
     )
 
-async def show_buy_allow(query , data):
-    """Show the admin menu"""
-    if data.replace("admin_buy_allow","") == "":
-        status_icon = "است ✅" if config.ALLOW_BUY else "نیست ❌"
-        await query.edit_message_text(
-            "فروش فعال "+status_icon+"\n\n",
-            reply_markup=get_buy_allow_keyboard()
-        )
-    elif data.replace("admin_buy_allow_","") == "yes":
-        config.ALLOW_BUY = True
-        status_icon = "است ✅" if config.ALLOW_BUY else "نیست ❌"
-        await query.edit_message_text(
-            "فروش فعال " + status_icon + "\n\n",
-            reply_markup=get_buy_allow_keyboard()
-        )
-    else:
-        config.ALLOW_BUY = False
-        status_icon = "است ✅" if config.ALLOW_BUY else "نیست ❌"
-        await query.edit_message_text(
-            "فروش فعال " + status_icon + "\n\n",
-            reply_markup=get_buy_allow_keyboard()
-        )
+async def show_buy_allow(query, data):
+    if data in ("admin_buy_allow_yes", "admin_buy_allow_no"):
+        db.set_sales_enabled(data == "admin_buy_allow_yes")
+    status = "است ✅" if db.sales_enabled() else "نیست ❌"
+    await query.edit_message_text(f"فروش فعال {status}", reply_markup=get_buy_allow_keyboard())
+
+
 async def show_pending_approvals(query, context: ContextTypes.DEFAULT_TYPE = None):
     """Show all pending payment approvals"""
     # Use the database function instead of direct SQL queries
@@ -3473,6 +3458,22 @@ def build_application():
     return builder.build()
 
 
+async def dispatch_callback(update, context):
+    query = update.callback_query
+    if query.data.startswith("admin_assign_client_"):
+        return await start_assign_client(query, query.data.removeprefix("admin_assign_client_"), context)
+    if query.data.startswith("admin_assign_pick_"):
+        client_id, uid = query.data.removeprefix("admin_assign_pick_").rsplit("_", 1)
+        return await pick_assign_user(query, client_id, int(uid), context)
+    return await callback_handler(update, context)
+
+
+async def dispatch_text(update, context):
+    if context.user_data.get("assign_client_id"):
+        return await handle_assign_client_message(update, context)
+    return await handle_support_message(update, context)
+
+
 def main():
     """Main function to start the bot"""
     init_db()
@@ -3486,39 +3487,9 @@ def main():
     application.add_handler(CommandHandler("broadcast", broadcast_command))
     application.add_handler(CommandHandler("support", support_command))
 
-    # ---- Assign flow: Callback handlers (specific ones first) ----
-    application.add_handler(CallbackQueryHandler(
-        lambda u, c: start_assign_client(
-            u.callback_query,
-            u.callback_query.data.replace("admin_assign_client_", ""),
-            c,
-        ),
-        pattern=r"^admin_assign_client_",
-    ))
-
-    application.add_handler(CallbackQueryHandler(
-        lambda u, c: pick_assign_user(
-            u.callback_query,
-            u.callback_query.data.replace("admin_assign_pick_", "").rsplit("_", 1)[0],
-            int(u.callback_query.data.replace("admin_assign_pick_", "").rsplit("_", 1)[1]),
-            c,
-        ),
-        pattern=r"^admin_assign_pick_",
-    ))
-
-    # ---- Main callback dispatcher (must come AFTER specific ones above) ----
-    application.add_handler(CallbackQueryHandler(callback_handler))
-
-    # ---- Media / text ----
+    application.add_handler(CallbackQueryHandler(dispatch_callback))
     application.add_handler(MessageHandler(filters.PHOTO, handle_receipt))
-
-    # Single text handler: dispatches internally to assign-flow or support flow
-    async def _text_router(update, context):
-        if context.user_data.get("assign_client_id"):
-            return await handle_assign_client_message(update, context)
-        return await handle_support_message(update, context)
-
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, _text_router))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, dispatch_text))
 
     application.add_error_handler(error_handler)
 

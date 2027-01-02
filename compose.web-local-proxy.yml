@@ -1,0 +1,7 @@
+# Linux only. The web process needs the same loopback proxy as the bot.
+services:
+  web:
+    network_mode: host
+    ports: !reset []
+    environment:
+      WEB_LISTEN_PORT: ${WEB_PORT:-5500}

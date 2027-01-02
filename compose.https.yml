@@ -1,0 +1,14 @@
+# Use with docker-compose.yml. Point these host paths at the domain's PEM files.
+services:
+  web:
+    environment:
+      WEB_TLS_CERT: /run/secrets/web_chain
+      WEB_TLS_KEY: /run/secrets/web_key
+    secrets:
+      - web_chain
+      - web_key
+secrets:
+  web_chain:
+    file: ${WEB_CERT_FILE:?Set WEB_CERT_FILE to your fullchain.pem path}
+  web_key:
+    file: ${WEB_KEY_FILE:?Set WEB_KEY_FILE to your privkey.pem path}

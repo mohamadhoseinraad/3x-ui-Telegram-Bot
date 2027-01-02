@@ -3,6 +3,7 @@
 <section class="card">
   <h2>{{ t('support') }}</h2>
   <form method="post" class="grid-form">
+    <input type="hidden" name="csrf" value="{{ session.csrf }}">
     <label>{{ t('new_ticket_subject') }}
       <input type="text" name="subject" required>
     </label>

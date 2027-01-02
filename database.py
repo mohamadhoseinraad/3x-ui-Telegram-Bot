@@ -519,6 +519,18 @@ def get_web_account(username):
     return account
 
 
+def sales_enabled():
+    import config
+    with closing(sqlite3.connect(DB_FILE)) as conn:
+        row = conn.execute("SELECT setting_value FROM app_settings WHERE setting_key='allow_buy'").fetchone()
+    return row[0] == "1" if row else config.ALLOW_BUY
+
+
+def set_sales_enabled(enabled):
+    with closing(sqlite3.connect(DB_FILE)) as conn, conn:
+        conn.execute("INSERT OR REPLACE INTO app_settings VALUES ('allow_buy', ?)", (str(int(enabled)),))
+
+
 def atlas_settings():
     with closing(sqlite3.connect(DB_FILE)) as conn:
         return {key: value == '1' for key, value in conn.execute(

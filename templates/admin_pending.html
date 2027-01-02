@@ -25,9 +25,11 @@
           <td><textarea rows="2" readonly>{{ p[5] }}</textarea></td>
           <td>
             <form method="post" action="{{ url_for('approve_payment_web', payment_id=p[0]) }}" class="inline-form">
+              <input type="hidden" name="csrf" value="{{ session.csrf }}">
               <button type="submit">Approve</button>
             </form>
             <form method="post" action="{{ url_for('reject_payment_web', payment_id=p[0]) }}" class="inline-form">
+              <input type="hidden" name="csrf" value="{{ session.csrf }}">
               <button type="submit" class="danger">Reject</button>
             </form>
           </td>

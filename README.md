@@ -107,26 +107,37 @@ For local development, run `python -m flask --app mini_app run --port 5501`. Ope
 
 ### Flask web panel
 
-You can run a web version of the same management flows:
+The web dashboard and admin menu use the same keyboards and handlers as Telegram. The web panel keeps the current prompt in memory for up to 30 minutes per browser session. Keep one Gunicorn worker with multiple threads. Restarting the process closes open prompts. Order records and wallet balances stay in SQLite. Keep the bot running for Atlas Pay polling and scheduled notifications.
 
-1. Install web dependencies:
-   ```
-   pip install -r requirements-web.txt
-   ```
-2. Start the web app:
-   ```
-   python app.py
-   ```
-3. Open:
-   ```
-   http://127.0.0.1:5000
-   ```
+For a local check, run `python -m pip install -r requirements-web.txt` and `python app.py`, then open `http://127.0.0.1:5500/login`. Use HTTPS on a public host. Sign in with an existing web account. New accounts need an invite from **Admin → Web administration** after the first registration. Start the bot in Telegram before linking a numeric ID. Enter the one-time code sent to that private chat within five minutes. Existing linked accounts retain their ID. Only IDs in `ADMIN_IDS` receive the admin menu.
 
-### Web App Notes
+### Serve a domain over HTTPS
 
-- Login now uses a web username and password. On the first login, you can also provide a Telegram ID, phone number, or Telegram username once to link the account to the bot-side user record.
-- Admin access is controlled by `ADMIN_IDS` in `config.py`.
-- Payment receipt in web is a text/reference field (instead of Telegram file IDs).
+Point the domain at the VPS and choose an available HTTPS port. Obtain a matching certificate chain and unencrypted PEM key from your certificate provider. Keep them outside the repository. This setup serves existing files and does not issue or renew certificates.
+
+In the existing Compose project, set these values in the private `.env`. Replace the domain and paths with yours. Optionally generate a persistent `WEB_SECRET_KEY` with `openssl rand -hex 32`. If omitted, sessions expire when the process restarts.
+
+```dotenv
+WEB_PORT=443
+WEB_CERT_FILE=/etc/letsencrypt/live/panel.example.com/fullchain.pem
+WEB_KEY_FILE=/etc/letsencrypt/live/panel.example.com/privkey.pem
+BOT_IMAGE=3x-ui-telegram-bot:web-panel
+```
+
+Build from this checkout and run in the same project so the existing `bot_data` volume is reused.
+
+```sh
+docker build -t 3x-ui-telegram-bot:web-panel .
+docker compose -f docker-compose.yml -f compose.https.yml up -d --pull never web bot
+```
+
+For a **Linux VPS with SOCKS listening on host 127.0.0.1**, use this command instead of the previous Compose command. The two optional host network files give the web and bot processes access to the host loopback interface. The web override requires Compose with support for `!reset`.
+
+```sh
+docker compose -f docker-compose.yml -f compose.https.yml -f compose.local-proxy.yml -f compose.web-local-proxy.yml up -d --pull never web bot
+```
+
+Visit `https://panel.example.com/login`. If port 443 is already used by a reverse proxy, keep TLS there and omit the HTTPS override, or choose another free HTTPS port and include it in the URL. Use the same Compose files for subsequent updates. After renewing certificates, repeat the corresponding command with `up -d --pull never --force-recreate web` to remount the new files. Missing or mismatched certificates stop HTTPS startup. Without Compose, set `WEB_TLS_CERT` and `WEB_TLS_KEY` to the process-visible paths and run `python web_server.py`.
 
 ## Admin Commands
 

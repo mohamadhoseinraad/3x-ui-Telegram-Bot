@@ -38,3 +38,10 @@ SERVERS_JSON=[{"id":"de1","name":"Germany 1","url":"https://panel1.example.com",
 # INBOUND_ID=1
 # HOST=example.com
 # PORT=443
+
+# Web panel. Use a private random secret to keep sessions across restarts.
+WEB_SECRET_KEY=
+WEB_PORT=5500
+# For compose.https.yml set WEB_PORT=443 and both absolute host paths.
+WEB_CERT_FILE=
+WEB_KEY_FILE=

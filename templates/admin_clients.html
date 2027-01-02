@@ -29,6 +29,7 @@
           <td>{{ c.source }}</td>
           <td>
             <form method="post" action="{{ url_for('admin_delete_client', client_id=c.client_id) }}">
+              <input type="hidden" name="csrf" value="{{ session.csrf }}">
               <button type="submit" class="danger">Delete</button>
             </form>
           </td>

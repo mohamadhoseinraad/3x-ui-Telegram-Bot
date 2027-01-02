@@ -7,7 +7,7 @@ services:
     environment:
       DB_FILE: /data/xui_bot_.db
     ports:
-      - "5500:5500"
+      - "${WEB_PORT:-5500}:5500"
     volumes:
       - bot_data:/data
     restart: unless-stopped

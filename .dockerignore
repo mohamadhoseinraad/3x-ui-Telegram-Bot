@@ -13,3 +13,7 @@ venv
 **/*.sqlite-*
 **/*.sqlite3
 **/*.sqlite3-*
+*.pem
+*.key
+*.pfx
+*.p12
